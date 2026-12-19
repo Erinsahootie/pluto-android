@@ -1,0 +1,143 @@
+package com.erinsahootie.plutoandroid
+
+import android.graphics.Bitmap
+import android.graphics.Rect
+import android.os.Bundle
+import android.view.SurfaceHolder
+import android.view.SurfaceView
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+
+// Pluto palette (house theme).
+val PlutoBg = Color(0xFF2E2E2E)
+val PlutoHover = Color(0xFF434343)
+val PlutoAccent = Color(0xFF3E88FF)
+val PlutoAccentSoft = Color(0xFFA1C0EB)
+val PlutoPurple = Color(0xFFCF7DFF)
+
+class MainActivity : ComponentActivity() {
+    private var handle: Long = -1
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        handle = PlutoNative.create(1080, 2400)
+        setContent { PlutoChrome() }
+    }
+
+    override fun onDestroy() {
+        if (handle >= 0) PlutoNative.destroy(handle)
+        super.onDestroy()
+    }
+
+    @Composable
+    private fun PlutoChrome() {
+        var url by remember { mutableStateOf("https://example.com") }
+        var tabs by remember { mutableStateOf(listOf("Example")) }
+        Column(Modifier.fillMaxSize().background(PlutoBg)) {
+            // Tab strip placeholder.
+            Row(Modifier.fillMaxWidth().padding(8.dp)) {
+                tabs.forEach { title ->
+                    Surface(
+                        color = PlutoHover, shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.padding(end = 6.dp)
+                    ) {
+                        Text(title, color = Color.White,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
+                    }
+                }
+                TextButton(onClick = { tabs = tabs + "New tab" }) {
+                    Text("+", color = PlutoPurple)
+                }
+            }
+            // URL bar.
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                OutlinedTextField(
+                    value = url, onValueChange = { url = it },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = {
+                        PlutoNative.navigate(handle, url)
+                    }),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = PlutoAccent,
+                        unfocusedBorderColor = PlutoHover,
+                        focusedTextColor = Color.White,
+                        unfocusedTextColor = Color.White
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+                Button(
+                    onClick = { PlutoNative.navigate(handle, url) },
+                    colors = ButtonDefaults.buttonColors(containerColor = PlutoAccent),
+                    modifier = Modifier.padding(start = 8.dp)
+                ) { Text("Go") }
+            }
+            // Web content: engine frame (RGBA bitmap seam) blitted
+            // into the SurfaceView. Vulkan surface is next stage.
+            AndroidView(
+                factory = { ctx ->
+                    SurfaceView(ctx).apply {
+                        holder.addCallback(object : SurfaceHolder.Callback {
+                            @Volatile var running = false
+                            var thread: Thread? = null
+                            override fun surfaceCreated(h: SurfaceHolder) {
+                                running = true
+                                PlutoNative.navigate(handle, url)
+                                thread = Thread {
+                                    while (running) {
+                                        val w = width; val ht = height
+                                        if (w > 0 && ht > 0) {
+                                            val rgba = PlutoNative.renderBitmap(handle, w, ht)
+                                            if (rgba != null && rgba.size == w * ht * 4) {
+                                                val bmp = Bitmap.createBitmap(w, ht, Bitmap.Config.ARGB_8888)
+                                                val px = IntArray(w * ht)
+                                                for (i in px.indices) {
+                                                    val o = i * 4
+                                                    px[i] = (rgba[o + 3].toInt() and 0xff shl 24) or
+                                                        (rgba[o].toInt() and 0xff shl 16) or
+                                                        (rgba[o + 1].toInt() and 0xff shl 8) or
+                                                        (rgba[o + 2].toInt() and 0xff)
+                                                }
+                                                bmp.setPixels(px, 0, w, 0, 0, w, ht)
+                                                val canvas = h.lockCanvas()
+                                                if (canvas != null) {
+                                                    canvas.drawBitmap(bmp, null, Rect(0, 0, w, ht), null)
+                                                    h.unlockCanvasAndPost(canvas)
+                                                }
+                                                bmp.recycle()
+                                            }
+                                        }
+                                        Thread.sleep(100)
+                                    }
+                                }.apply { start() }
+                            }
+                            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
+                                PlutoNative.resize(handle, w, ht)
+                            }
+                            override fun surfaceDestroyed(h: SurfaceHolder) {
+                                running = false
+                                thread?.join(500)
+                            }
+                        })
+                        setOnTouchListener { _, e ->
+                            PlutoNative.touch(handle, e.actionMasked, e.x, e.y); true
+                        }
+                    }
+                },
+                modifier = Modifier.fillMaxSize().padding(top = 8.dp)
+            )
+        }
+    }
+}

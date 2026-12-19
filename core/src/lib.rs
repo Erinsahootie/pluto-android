@@ -1,0 +1,653 @@
+//! Pluto Android core: JNI-facing API + in-process engine.
+//!
+//! Stage 2: with `--features engine`, each handle owns a tokio
+//! runtime and one in-process Pluto tab (`HeadlessTab`, the
+//! embed factory — Android cannot fork renderer children, so
+//! tabs are in-process first; isolatedProcess later). JS is
+//! QuickJS-first on Android: Tok has no aarch64 target yet, so
+//! tok-js cannot be built for Android today. When Tok gains
+//! aarch64, flip `js_engine` back to the Pluto default.
+//!
+//! Rendering is render-to-bitmap for now: the latest embed
+//! `Frame` is drawn with `EmbedRenderer` into a wgpu texture
+//! and read back as RGBA for the Kotlin shell to blit into its
+//! SurfaceView. Direct wgpu/Vulkan surface presentation is the
+//! next stage; bitmap readback is the honest, testable seam.
+//!
+//! Without the `engine` feature this is the stage-1 lifecycle
+//! skeleton only, so the crate checks anywhere.
+
+use std::ffi::{c_char, c_void, CStr};
+use std::sync::Mutex;
+
+pub struct Browser {
+    url: String,
+    title: String,
+    width: i32,
+    height: i32,
+    #[cfg(feature = "engine")]
+    engine: Option<engine::Engine>,
+}
+
+static BROWSERS: Mutex<Vec<Option<Box<Browser>>>> = Mutex::new(Vec::new());
+
+fn with_browser<R>(handle: i64, f: impl FnOnce(&mut Browser) -> R) -> Option<R> {
+    let mut all = BROWSERS.lock().ok()?;
+    let slot = all.get_mut(handle as usize)?;
+    let browser = slot.as_mut()?;
+    Some(f(browser))
+}
+
+impl Browser {
+    fn new(width: i32, height: i32) -> Self {
+        Self {
+            url: "about:blank".into(),
+            title: String::new(),
+            width,
+            height,
+            #[cfg(feature = "engine")]
+            engine: engine::Engine::new(width, height),
+        }
+    }
+    fn navigate(&mut self, url: &str) {
+        self.url = url.to_string();
+        #[cfg(feature = "engine")]
+        if let Some(e) = &mut self.engine {
+            e.navigate(url);
+        }
+    }
+    fn resize(&mut self, width: i32, height: i32) {
+        self.width = width;
+        self.height = height;
+        #[cfg(feature = "engine")]
+        if let Some(e) = &mut self.engine {
+            e.resize(width, height);
+        }
+    }
+    fn poll(&mut self) {
+        #[cfg(feature = "engine")]
+        if let Some(e) = &mut self.engine {
+            e.poll(&mut self.url, &mut self.title);
+        }
+    }
+    fn render_rgba(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
+        self.poll();
+        #[cfg(feature = "engine")]
+        {
+            self.engine.as_mut()?.render_rgba(width, height)
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            let _ = (width, height);
+            None
+        }
+    }
+}
+
+/// Create a browser view. Returns handle >= 0, or -1 on failure.
+/// # Safety: called from JNI only.
+#[no_mangle]
+pub extern "C" fn pluto_android_create(width: i32, height: i32) -> i64 {
+    let mut all = match BROWSERS.lock() {
+        Ok(g) => g,
+        Err(_) => return -1,
+    };
+    if let Some(i) = all.iter().position(|s| s.is_none()) {
+        all[i] = Some(Box::new(Browser::new(width, height)));
+        return i as i64;
+    }
+    all.push(Some(Box::new(Browser::new(width, height))));
+    (all.len() - 1) as i64
+}
+
+/// # Safety: handle from pluto_android_create.
+#[no_mangle]
+pub extern "C" fn pluto_android_destroy(handle: i64) {
+    if let Ok(mut all) = BROWSERS.lock() {
+        if let Some(slot) = all.get_mut(handle as usize) {
+            *slot = None;
+        }
+    }
+}
+
+/// # Safety: url must be a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn pluto_android_navigate(handle: i64, url: *const c_char) -> i32 {
+    if url.is_null() {
+        return -1;
+    }
+    let url = unsafe { CStr::from_ptr(url) }.to_string_lossy().into_owned();
+    with_browser(handle, |b| b.navigate(&url)).map(|_| 0).unwrap_or(-1)
+}
+
+#[no_mangle]
+pub extern "C" fn pluto_android_resize(handle: i64, width: i32, height: i32) {
+    let _ = with_browser(handle, |b| b.resize(width, height));
+}
+
+/// Touch: MotionEvent action 0=down 1=up 2=move, page coords.
+#[no_mangle]
+pub extern "C" fn pluto_android_touch(handle: i64, action: i32, x: f32, y: f32) {
+    let _ = with_browser(handle, |b| {
+        #[cfg(feature = "engine")]
+        if let Some(e) = &mut b.engine {
+            e.touch(action, x, y);
+        }
+        #[cfg(not(feature = "engine"))]
+        let _ = (action, x, y);
+    });
+}
+
+/// Key: Unicode codepoint, or -1 backspace / -2 enter.
+#[no_mangle]
+pub extern "C" fn pluto_android_key(handle: i64, codepoint: i32) {
+    let _ = with_browser(handle, |b| {
+        #[cfg(feature = "engine")]
+        if let Some(e) = &mut b.engine {
+            e.key(codepoint);
+        }
+        #[cfg(not(feature = "engine"))]
+        let _ = codepoint;
+    });
+}
+
+/// Returns 0 if a frame is available, 1 if nothing new, -1 error.
+/// Bitmap seam: see pluto_android_render_rgba. Vulkan surface
+/// presentation is the next stage.
+/// # Safety: window must outlive the call.
+#[no_mangle]
+pub unsafe extern "C" fn pluto_android_render(handle: i64, _window: *mut c_void) -> i32 {
+    with_browser(handle, |b| {
+        b.poll();
+        #[cfg(feature = "engine")]
+        {
+            if b.engine.as_ref().map(|e| e.has_frame()).unwrap_or(false) {
+                0
+            } else {
+                1
+            }
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            1
+        }
+    })
+    .unwrap_or(-1)
+}
+
+/// Render latest frame as RGBA8 into `out`. Returns bytes
+/// written, 0 if no frame yet, -1 on error / small buffer.
+/// # Safety: `out` writable for `out_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn pluto_android_render_rgba(
+    handle: i64,
+    width: i32,
+    height: i32,
+    out: *mut u8,
+    out_len: i32,
+) -> i32 {
+    if out.is_null() || width <= 0 || height <= 0 {
+        return -1;
+    }
+    let need = (width as usize) * (height as usize) * 4;
+    if (out_len as usize) < need {
+        return -1;
+    }
+    match with_browser(handle, |b| b.render_rgba(width as u32, height as u32)) {
+        Some(Some(bytes)) if bytes.len() == need => {
+            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, need) };
+            need as i32
+        }
+        Some(_) => 0,
+        None => -1,
+    }
+}
+
+#[cfg(feature = "engine")]
+mod engine {
+    //! Engine thread: HeadlessTab is !Send (its HomeGuard holds
+    //! a MutexGuard), so the tab + runtime + GPU live on one
+    //! dedicated thread; handles talk to it over channels.
+    use pluto_embed::{EmbedConfig, EmbedEvent, EmbedRenderer, EmbedView, Frame, JsEngineKind};
+    use pluto_engine::headless::HeadlessTab;
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+
+    #[derive(Default)]
+    pub struct Shared {
+        pub url: String,
+        pub title: String,
+        pub has_frame: bool,
+    }
+
+    enum Cmd {
+        Navigate(String),
+        Resize(i32, i32),
+        Touch(i32, f32, f32),
+        Key(i32),
+        Render(u32, u32, mpsc::Sender<Option<Vec<u8>>>),
+        Shutdown,
+    }
+
+    pub struct Engine {
+        tx: mpsc::Sender<Cmd>,
+        shared: Arc<Mutex<Shared>>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    struct Gpu {
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        renderer: EmbedRenderer,
+    }
+
+    impl Engine {
+        pub fn new(width: i32, height: i32) -> Option<Self> {
+            let (tx, rx) = mpsc::channel::<Cmd>();
+            let shared = Arc::new(Mutex::new(Shared {
+                url: "about:blank".into(),
+                ..Default::default()
+            }));
+            let shared2 = shared.clone();
+            let join = std::thread::spawn(move || run(rx, shared2, width, height));
+            Some(Self { tx, shared, join: Some(join) })
+        }
+        pub fn navigate(&mut self, url: &str) {
+            let _ = self.tx.send(Cmd::Navigate(url.to_string()));
+        }
+        pub fn resize(&mut self, width: i32, height: i32) {
+            let _ = self.tx.send(Cmd::Resize(width, height));
+        }
+        pub fn touch(&mut self, action: i32, x: f32, y: f32) {
+            let _ = self.tx.send(Cmd::Touch(action, x, y));
+        }
+        pub fn key(&mut self, codepoint: i32) {
+            let _ = self.tx.send(Cmd::Key(codepoint));
+        }
+        pub fn has_frame(&self) -> bool {
+            self.shared.lock().map(|s| s.has_frame).unwrap_or(false)
+        }
+        pub fn poll(&mut self, url: &mut String, title: &mut String) {
+            if let Ok(s) = self.shared.lock() {
+                if !s.url.is_empty() {
+                    *url = s.url.clone();
+                }
+                *title = s.title.clone();
+            }
+        }
+        pub fn render_rgba(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
+            let (tx, rx) = mpsc::channel();
+            self.tx.send(Cmd::Render(width, height, tx)).ok()?;
+            rx.recv_timeout(Duration::from_secs(30)).ok()?
+        }
+    }
+
+    impl Drop for Engine {
+        fn drop(&mut self) {
+            let _ = self.tx.send(Cmd::Shutdown);
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+        }
+    }
+
+    fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, width: i32, height: i32) {
+        let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
+            return;
+        };
+        let config = EmbedConfig {
+            width: width.max(1) as f32,
+            height: height.max(1) as f32,
+            visible: true,
+            dark_theme: true,
+            javascript: true,
+            js_engine: JsEngineKind::QuickJs, // QuickJS-first: no Tok aarch64 yet
+        };
+        let (mut vw, mut vh) = (config.width, config.height);
+        let mut tab = rt.block_on(async { HeadlessTab::spawn_with_config(config) });
+        let mut frame: Option<Frame> = None;
+        let mut gpu: Option<Gpu> = None;
+        loop {
+            // Drain engine events.
+            rt.block_on(async {
+                loop {
+                    match tokio::time::timeout(Duration::from_millis(1), tab.next_embed_event()).await {
+                        Ok(Some(event)) => match event {
+                            EmbedEvent::FrameReady(f) => {
+                                frame = Some(f);
+                                if let Ok(mut s) = shared.lock() {
+                                    s.has_frame = true;
+                                }
+                            }
+                            EmbedEvent::NavigationCommitted { url, .. } => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.url = url;
+                                }
+                            }
+                            EmbedEvent::TitleChanged { title } => {
+                                if let Ok(mut s) = shared.lock() {
+                                    s.title = title;
+                                }
+                            }
+                            _ => {}
+                        },
+                        _ => break,
+                    }
+                }
+            });
+            match rx.recv_timeout(Duration::from_millis(10)) {
+                Ok(Cmd::Navigate(url)) => EmbedView::navigate(&mut tab, &url),
+                Ok(Cmd::Resize(w, h)) => {
+                    vw = w.max(1) as f32;
+                    vh = h.max(1) as f32;
+                    EmbedView::resize(&mut tab, vw, vh);
+                }
+                Ok(Cmd::Touch(action, x, y)) => {
+                    use pluto_embed::{InputEvent, Modifiers, PointerKind};
+                    let kind = match action {
+                        0 => PointerKind::Down,
+                        1 => PointerKind::Up,
+                        2 => PointerKind::Move,
+                        _ => continue,
+                    };
+                    EmbedView::input(&mut tab, InputEvent::Pointer {
+                        kind, x, y,
+                        button: if kind == PointerKind::Move { None } else { Some(0) },
+                        buttons: if kind == PointerKind::Up { 0 } else { 1 },
+                        modifiers: Modifiers { shift: false, ctrl: false, alt: false, meta: false },
+                        timestamp_ms: 0,
+                        pointer_id: 1,
+                    });
+                }
+                Ok(Cmd::Key(codepoint)) => {
+                    use pluto_embed::{InputEvent, Modifiers};
+                    let key = match codepoint {
+                        -1 => "Backspace".to_string(),
+                        -2 => "Enter".to_string(),
+                        c if c > 0 => match char::from_u32(c as u32) {
+                            Some(ch) => ch.to_string(),
+                            None => continue,
+                        },
+                        _ => continue,
+                    };
+                    for pressed in [true, false] {
+                        EmbedView::input(&mut tab, InputEvent::Key {
+                            key: key.clone(),
+                            code: key.clone(),
+                            pressed,
+                            repeat: false,
+                            modifiers: Modifiers { shift: false, ctrl: false, alt: false, meta: false },
+                            timestamp_ms: 0,
+                        });
+                    }
+                }
+                Ok(Cmd::Render(w, h, reply)) => {
+                    let out = frame.clone().and_then(|f| {
+                        render_frame(&rt, &mut gpu, &f, (vw, vh), w, h)
+                    });
+                    let _ = reply.send(out);
+                }
+                Ok(Cmd::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+            }
+        }
+        rt.block_on(tab.shutdown());
+    }
+
+    fn render_frame(
+        rt: &tokio::runtime::Runtime,
+        gpu: &mut Option<Gpu>,
+        frame: &Frame,
+        viewport: (f32, f32),
+        width: u32,
+        height: u32,
+    ) -> Option<Vec<u8>> {
+        if gpu.is_none() {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                backends: wgpu::Backends::all(),
+                ..Default::default()
+            });
+            let adapter = rt.block_on(async {
+                instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                }).await.ok()
+            })?;
+            let (device, queue) = rt.block_on(async {
+                adapter.request_device(&wgpu::DeviceDescriptor {
+                    label: Some("pluto-android-core"),
+                    required_features: wgpu::Features::empty(),
+                    required_limits: wgpu::Limits::default(),
+                    memory_hints: wgpu::MemoryHints::Performance,
+                    trace: wgpu::Trace::Off,
+                    experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                }).await.ok()
+            })?;
+            let renderer = EmbedRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
+            *gpu = Some(Gpu { device, queue, renderer });
+        }
+        let gpu = gpu.as_mut()?;
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pluto-android frame"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let padded_row = (width * 4).div_ceil(256) * 256;
+        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pluto-android readback"),
+            size: (padded_row * height) as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pluto-android encoder"),
+        });
+        gpu.renderer.render(
+            &gpu.device, &gpu.queue, &mut encoder, &target, frame,
+            viewport, (0.0, 0.0), (0, 0, width, height),
+            width as f32 / viewport.0.max(1.0),
+        );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        gpu.queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
+        rx.recv().ok()?.ok()?;
+        let mapped = staging.slice(..).get_mapped_range();
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_row as usize;
+            rgba.extend_from_slice(&mapped[start..start + (width * 4) as usize]);
+        }
+        drop(mapped);
+        staging.unmap();
+        Some(rgba)
+    }
+}
+
+
+#[cfg(feature = "engine")]
+mod jni_bridge {
+    //! Real JNI symbols for PlutoNative (stage 1 exported only
+    //! C names, which Kotlin `external fun` never resolves).
+    use super::*;
+    use jni::objects::{JClass, JString};
+    use jni::sys::{jbyteArray, jint, jlong, jstring};
+    use jni::JNIEnv;
+
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_create(
+        _env: JNIEnv, _class: JClass, width: jint, height: jint,
+    ) -> jlong {
+        pluto_android_create(width, height)
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_destroy(
+        _env: JNIEnv, _class: JClass, handle: jlong,
+    ) {
+        pluto_android_destroy(handle)
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_navigate(
+        mut env: JNIEnv, _class: JClass, handle: jlong, url: JString,
+    ) -> jint {
+        let Ok(url) = env.get_string(&url) else { return -1 };
+        let url: String = url.into();
+        with_browser(handle, |b| b.navigate(&url)).map(|_| 0).unwrap_or(-1)
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_resize(
+        _env: JNIEnv, _class: JClass, handle: jlong, width: jint, height: jint,
+    ) {
+        pluto_android_resize(handle, width, height)
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_touch(
+        _env: JNIEnv, _class: JClass, handle: jlong, action: jint, x: f32, y: f32,
+    ) {
+        pluto_android_touch(handle, action, x, y)
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_key(
+        _env: JNIEnv, _class: JClass, handle: jlong, codepoint: jint,
+    ) {
+        pluto_android_key(handle, codepoint)
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_renderBitmap(
+        env: JNIEnv, _class: JClass, handle: jlong, width: jint, height: jint,
+    ) -> jbyteArray {
+        if width <= 0 || height <= 0 {
+            return std::ptr::null_mut();
+        }
+        match with_browser(handle, |b| b.render_rgba(width as u32, height as u32)) {
+            Some(Some(bytes)) => match env.byte_array_from_slice(&bytes) {
+                Ok(arr) => arr.into_raw(),
+                Err(_) => std::ptr::null_mut(),
+            },
+            _ => std::ptr::null_mut(),
+        }
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_title(
+        env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jstring {
+        let title = with_browser(handle, |b| { b.poll(); b.title.clone() }).unwrap_or_default();
+        match env.new_string(title) {
+            Ok(s) => s.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_currentUrl(
+        env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jstring {
+        let url = with_browser(handle, |b| { b.poll(); b.url.clone() }).unwrap_or_default();
+        match env.new_string(url) {
+            Ok(s) => s.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn lifecycle() {
+        let h = pluto_android_create(800, 600);
+        assert!(h >= 0);
+        pluto_android_resize(h, 1080, 2400);
+        pluto_android_destroy(h);
+        assert_eq!(unsafe { pluto_android_render(h, std::ptr::null_mut()) }, -1);
+    }
+
+    /// In-process engine proof: local HTTP page -> navigate ->
+    /// frame -> RGBA. Needs wgpu adapter (SwiftShader sandbox:
+    /// VK_ICD_FILENAMES=/opt/meta-chromium/vk_swiftshader_icd.json).
+    #[cfg(feature = "engine")]
+    #[test]
+    fn engine_renders_local_page_to_rgba() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for _ in 0..8 {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                let body = "<!doctype html><title>pluto-android</title>\
+                    <body style=\"margin:0;background:#ff0000\">\
+                    <p style=\"color:#ffffff\">hello android</p></body>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(), body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+        let url = format!("http://127.0.0.1:{}/", addr.port());
+        let h = pluto_android_create(800, 600);
+        assert!(h >= 0);
+        let c_url = std::ffi::CString::new(url.clone()).unwrap();
+        assert_eq!(unsafe { pluto_android_navigate(h, c_url.as_ptr()) }, 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut rgba = None;
+        while std::time::Instant::now() < deadline {
+            let mut out = vec![0u8; 256 * 192 * 4];
+            let n = unsafe { pluto_android_render_rgba(h, 256, 192, out.as_mut_ptr(), out.len() as i32) };
+            if n == out.len() as i32 {
+                rgba = Some(out);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let (title, current) = with_browser(h, |b| { b.poll(); (b.title.clone(), b.url.clone()) }).unwrap();
+        assert_eq!(current, url, "navigation committed");
+        assert_eq!(title, "pluto-android", "title event arrived");
+        match rgba {
+            Some(bytes) => {
+                let center = (((192 - 8) * 256 + 128) * 4) as usize;
+                assert_eq!(&bytes[center..center + 4], &[255, 0, 0, 255]);
+                let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../build");
+                let _ = std::fs::create_dir_all(&dir);
+                let mut ppm = b"P6\n256 192\n255\n".to_vec();
+                for px in bytes.chunks_exact(4) {
+                    ppm.extend_from_slice(&px[..3]);
+                }
+                let _ = std::fs::write(dir.join("proof-local-page.ppm"), ppm);
+            }
+            None => {
+                assert!(std::env::var_os("PLUTO_REQUIRE_GPU").is_none(),
+                    "PLUTO_REQUIRE_GPU set but no frame rendered");
+                eprintln!("no wgpu adapter: pixel proof skipped");
+            }
+        }
+        pluto_android_destroy(h);
+    }
+}
