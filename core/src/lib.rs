@@ -18,18 +18,32 @@
 //! skeleton only, so the crate checks anywhere.
 
 use std::ffi::{c_char, c_void, CStr};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 pub struct Browser {
     url: String,
     title: String,
     width: i32,
     height: i32,
+    frame_seq: Arc<AtomicU64>,
     #[cfg(feature = "engine")]
     engine: Option<engine::Engine>,
 }
 
 static BROWSERS: Mutex<Vec<Option<Box<Browser>>>> = Mutex::new(Vec::new());
+
+/// Per-handle frame sequence, parallel to `BROWSERS` but under
+/// its own lock: `with_browser` holds the BROWSERS lock for the
+/// whole (blocking) render, so the vsync-side `frame_seq` check
+/// must never queue behind it. The engine thread bumps the
+/// counter on every `FrameReady`; the shell renders only when
+/// it changes, so a static page costs zero renders/readbacks.
+static FRAME_SEQS: Mutex<Vec<Option<Arc<AtomicU64>>>> = Mutex::new(Vec::new());
+
+fn frame_seq_counter(handle: i64) -> Option<Arc<AtomicU64>> {
+    FRAME_SEQS.lock().ok()?.get(handle as usize)?.clone()
+}
 
 fn with_browser<R>(handle: i64, f: impl FnOnce(&mut Browser) -> R) -> Option<R> {
     let mut all = BROWSERS.lock().ok()?;
@@ -39,15 +53,19 @@ fn with_browser<R>(handle: i64, f: impl FnOnce(&mut Browser) -> R) -> Option<R> 
 }
 
 impl Browser {
-    fn new(width: i32, height: i32) -> Self {
+    fn new(width: i32, height: i32, frame_seq: Arc<AtomicU64>) -> Self {
         Self {
             url: "about:blank".into(),
             title: String::new(),
             width,
             height,
             #[cfg(feature = "engine")]
-            engine: engine::Engine::new(width, height),
+            engine: engine::Engine::new(width, height, frame_seq.clone()),
+            frame_seq,
         }
+    }
+    fn frame_seq(&self) -> u64 {
+        self.frame_seq.load(Ordering::Acquire)
     }
     fn navigate(&mut self, url: &str) {
         self.url = url.to_string();
@@ -92,22 +110,49 @@ pub extern "C" fn pluto_android_create(width: i32, height: i32) -> i64 {
         Ok(g) => g,
         Err(_) => return -1,
     };
-    if let Some(i) = all.iter().position(|s| s.is_none()) {
-        all[i] = Some(Box::new(Browser::new(width, height)));
-        return i as i64;
+    let counter = Arc::new(AtomicU64::new(0));
+    let browser = Box::new(Browser::new(width, height, counter.clone()));
+    let idx = if let Some(i) = all.iter().position(|s| s.is_none()) {
+        all[i] = Some(browser);
+        i
+    } else {
+        all.push(Some(browser));
+        all.len() - 1
+    };
+    drop(all);
+    if let Ok(mut seqs) = FRAME_SEQS.lock() {
+        if seqs.len() <= idx {
+            seqs.resize_with(idx + 1, || None);
+        }
+        seqs[idx] = Some(counter);
     }
-    all.push(Some(Box::new(Browser::new(width, height))));
-    (all.len() - 1) as i64
+    idx as i64
 }
 
 /// # Safety: handle from pluto_android_create.
 #[no_mangle]
 pub extern "C" fn pluto_android_destroy(handle: i64) {
+    if let Ok(mut seqs) = FRAME_SEQS.lock() {
+        if let Some(slot) = seqs.get_mut(handle as usize) {
+            *slot = None;
+        }
+    }
     if let Ok(mut all) = BROWSERS.lock() {
         if let Some(slot) = all.get_mut(handle as usize) {
             *slot = None;
         }
     }
+}
+
+/// Frame sequence for `handle`: 0 before the first frame,
+/// incremented on every new frame, -1 for a bad handle. Cheap
+/// and lock-light (never queues behind a render); the shell
+/// polls this on vsync and renders only on change.
+#[no_mangle]
+pub extern "C" fn pluto_android_frame_seq(handle: i64) -> i64 {
+    frame_seq_counter(handle)
+        .map(|c| c.load(Ordering::Acquire) as i64)
+        .unwrap_or(-1)
 }
 
 /// # Safety: url must be a valid NUL-terminated UTF-8 string.
@@ -159,16 +204,9 @@ pub extern "C" fn pluto_android_key(handle: i64, codepoint: i32) {
 pub unsafe extern "C" fn pluto_android_render(handle: i64, _window: *mut c_void) -> i32 {
     with_browser(handle, |b| {
         b.poll();
-        #[cfg(feature = "engine")]
-        {
-            if b.engine.as_ref().map(|e| e.has_frame()).unwrap_or(false) {
-                0
-            } else {
-                1
-            }
-        }
-        #[cfg(not(feature = "engine"))]
-        {
+        if b.frame_seq() > 0 {
+            0
+        } else {
             1
         }
     })
@@ -210,6 +248,7 @@ mod engine {
     //! dedicated thread; handles talk to it over channels.
     use pluto_embed::{EmbedConfig, EmbedEvent, EmbedRenderer, EmbedView, Frame, JsEngineKind};
     use pluto_engine::headless::HeadlessTab;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
 
@@ -217,7 +256,6 @@ mod engine {
     pub struct Shared {
         pub url: String,
         pub title: String,
-        pub has_frame: bool,
     }
 
     enum Cmd {
@@ -242,14 +280,14 @@ mod engine {
     }
 
     impl Engine {
-        pub fn new(width: i32, height: i32) -> Option<Self> {
+        pub fn new(width: i32, height: i32, frame_seq: Arc<AtomicU64>) -> Option<Self> {
             let (tx, rx) = mpsc::channel::<Cmd>();
             let shared = Arc::new(Mutex::new(Shared {
                 url: "about:blank".into(),
                 ..Default::default()
             }));
             let shared2 = shared.clone();
-            let join = std::thread::spawn(move || run(rx, shared2, width, height));
+            let join = std::thread::spawn(move || run(rx, shared2, frame_seq, width, height));
             Some(Self { tx, shared, join: Some(join) })
         }
         pub fn navigate(&mut self, url: &str) {
@@ -264,9 +302,6 @@ mod engine {
         pub fn key(&mut self, codepoint: i32) {
             let _ = self.tx.send(Cmd::Key(codepoint));
         }
-        pub fn has_frame(&self) -> bool {
-            self.shared.lock().map(|s| s.has_frame).unwrap_or(false)
-        }
         pub fn poll(&mut self, url: &mut String, title: &mut String) {
             if let Ok(s) = self.shared.lock() {
                 if !s.url.is_empty() {
@@ -277,8 +312,17 @@ mod engine {
         }
         pub fn render_rgba(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
             let (tx, rx) = mpsc::channel();
-            self.tx.send(Cmd::Render(width, height, tx)).ok()?;
-            rx.recv_timeout(Duration::from_secs(30)).ok()?
+            if self.tx.send(Cmd::Render(width, height, tx)).is_err() {
+                eprintln!("pluto-android: render request failed, engine thread gone");
+                return None;
+            }
+            match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(out) => out,
+                Err(e) => {
+                    eprintln!("pluto-android: render reply failed: {e}");
+                    None
+                }
+            }
         }
     }
 
@@ -291,8 +335,15 @@ mod engine {
         }
     }
 
-    fn run(rx: mpsc::Receiver<Cmd>, shared: Arc<Mutex<Shared>>, width: i32, height: i32) {
+    fn run(
+        rx: mpsc::Receiver<Cmd>,
+        shared: Arc<Mutex<Shared>>,
+        frame_seq: Arc<AtomicU64>,
+        width: i32,
+        height: i32,
+    ) {
         let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
+            eprintln!("pluto-android: tokio runtime build failed, engine not started");
             return;
         };
         let config = EmbedConfig {
@@ -302,6 +353,7 @@ mod engine {
             dark_theme: true,
             javascript: true,
             js_engine: JsEngineKind::QuickJs, // QuickJS-first: no Tok aarch64 yet
+            ..Default::default()
         };
         let (mut vw, mut vh) = (config.width, config.height);
         let mut tab = rt.block_on(async { HeadlessTab::spawn_with_config(config) });
@@ -315,9 +367,7 @@ mod engine {
                         Ok(Some(event)) => match event {
                             EmbedEvent::FrameReady(f) => {
                                 frame = Some(f);
-                                if let Ok(mut s) = shared.lock() {
-                                    s.has_frame = true;
-                                }
+                                frame_seq.fetch_add(1, Ordering::Release);
                             }
                             EmbedEvent::NavigationCommitted { url, .. } => {
                                 if let Ok(mut s) = shared.lock() {
@@ -412,9 +462,16 @@ mod engine {
                     power_preference: wgpu::PowerPreference::LowPower,
                     compatible_surface: None,
                     force_fallback_adapter: false,
-                }).await.ok()
-            })?;
-            let (device, queue) = rt.block_on(async {
+                }).await
+            });
+            let adapter = match adapter {
+                Ok(a) => a,
+                Err(e) => {
+                    eprintln!("pluto-android: wgpu adapter request failed: {e}");
+                    return None;
+                }
+            };
+            let device_queue = rt.block_on(async {
                 adapter.request_device(&wgpu::DeviceDescriptor {
                     label: Some("pluto-android-core"),
                     required_features: wgpu::Features::empty(),
@@ -422,8 +479,15 @@ mod engine {
                     memory_hints: wgpu::MemoryHints::Performance,
                     trace: wgpu::Trace::Off,
                     experimental_features: wgpu::ExperimentalFeatures::disabled(),
-                }).await.ok()
-            })?;
+                }).await
+            });
+            let (device, queue) = match device_queue {
+                Ok(dq) => dq,
+                Err(e) => {
+                    eprintln!("pluto-android: wgpu device request failed: {e}");
+                    return None;
+                }
+            };
             let renderer = EmbedRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
             *gpu = Some(Gpu { device, queue, renderer });
         }
@@ -476,8 +540,21 @@ mod engine {
         staging.slice(..).map_async(wgpu::MapMode::Read, move |r| {
             let _ = tx.send(r);
         });
-        gpu.device.poll(wgpu::PollType::wait_indefinitely()).ok()?;
-        rx.recv().ok()?.ok()?;
+        if let Err(e) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
+            eprintln!("pluto-android: wgpu device poll failed: {e:?}");
+            return None;
+        }
+        match rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                eprintln!("pluto-android: readback buffer map failed: {e:?}");
+                return None;
+            }
+            Err(e) => {
+                eprintln!("pluto-android: readback map reply lost: {e}");
+                return None;
+            }
+        }
         let mapped = staging.slice(..).get_mapped_range();
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for row in 0..height as usize {
@@ -543,15 +620,33 @@ mod jni_bridge {
         env: JNIEnv, _class: JClass, handle: jlong, width: jint, height: jint,
     ) -> jbyteArray {
         if width <= 0 || height <= 0 {
+            eprintln!("pluto-android: renderBitmap bad size {width}x{height}");
             return std::ptr::null_mut();
         }
         match with_browser(handle, |b| b.render_rgba(width as u32, height as u32)) {
             Some(Some(bytes)) => match env.byte_array_from_slice(&bytes) {
                 Ok(arr) => arr.into_raw(),
-                Err(_) => std::ptr::null_mut(),
+                Err(e) => {
+                    eprintln!("pluto-android: renderBitmap byte array alloc failed: {e}");
+                    std::ptr::null_mut()
+                }
             },
-            _ => std::ptr::null_mut(),
+            Some(None) => {
+                eprintln!("pluto-android: renderBitmap no frame rendered (seq {})",
+                    pluto_android_frame_seq(handle));
+                std::ptr::null_mut()
+            }
+            None => {
+                eprintln!("pluto-android: renderBitmap bad handle {handle}");
+                std::ptr::null_mut()
+            }
         }
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_frameSeq(
+        _env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jlong {
+        pluto_android_frame_seq(handle)
     }
     #[no_mangle]
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_title(
@@ -582,8 +677,11 @@ mod tests {
     fn lifecycle() {
         let h = pluto_android_create(800, 600);
         assert!(h >= 0);
+        assert_eq!(pluto_android_frame_seq(h), 0, "no frame yet");
         pluto_android_resize(h, 1080, 2400);
         pluto_android_destroy(h);
+        assert_eq!(pluto_android_frame_seq(h), -1, "destroyed handle");
+        assert_eq!(pluto_android_frame_seq(9999), -1, "unknown handle");
         assert_eq!(unsafe { pluto_android_render(h, std::ptr::null_mut()) }, -1);
     }
 

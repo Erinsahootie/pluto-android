@@ -3,6 +3,8 @@ package com.erinsahootie.plutoandroid
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Bundle
+import android.util.Log
+import android.view.Choreographer
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
@@ -19,6 +21,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 // Pluto palette (house theme).
 val PlutoBg = Color(0xFF2E2E2E)
@@ -28,6 +32,12 @@ val PlutoAccentSoft = Color(0xFFA1C0EB)
 val PlutoPurple = Color(0xFFCF7DFF)
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        private const val TAG = "PlutoAndroid"
+        // Failed render (e.g. GPU not up yet) retries the same
+        // frame at most this often instead of every vsync.
+        private const val RETRY_MS = 1000L
+    }
     private var handle: Long = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -89,46 +99,131 @@ class MainActivity : ComponentActivity() {
             AndroidView(
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
-                        holder.addCallback(object : SurfaceHolder.Callback {
+                        val surfaceHolder = holder
+                        surfaceHolder.addCallback(object : SurfaceHolder.Callback {
+                            // Render-on-change: Choreographer checks the
+                            // core frame sequence each vsync and only
+                            // renders when it advanced (or size changed).
+                            // Static page = zero renders/readbacks. The
+                            // render itself runs on a single background
+                            // thread so vsync/main never blocks on GPU
+                            // readback; requests coalesce while busy.
                             @Volatile var running = false
-                            var thread: Thread? = null
-                            override fun surfaceCreated(h: SurfaceHolder) {
-                                running = true
-                                PlutoNative.navigate(handle, url)
-                                thread = Thread {
-                                    while (running) {
-                                        val w = width; val ht = height
-                                        if (w > 0 && ht > 0) {
-                                            val rgba = PlutoNative.renderBitmap(handle, w, ht)
-                                            if (rgba != null && rgba.size == w * ht * 4) {
-                                                val bmp = Bitmap.createBitmap(w, ht, Bitmap.Config.ARGB_8888)
-                                                val px = IntArray(w * ht)
-                                                for (i in px.indices) {
-                                                    val o = i * 4
-                                                    px[i] = (rgba[o + 3].toInt() and 0xff shl 24) or
-                                                        (rgba[o].toInt() and 0xff shl 16) or
-                                                        (rgba[o + 1].toInt() and 0xff shl 8) or
-                                                        (rgba[o + 2].toInt() and 0xff)
-                                                }
-                                                bmp.setPixels(px, 0, w, 0, 0, w, ht)
-                                                val canvas = h.lockCanvas()
-                                                if (canvas != null) {
-                                                    canvas.drawBitmap(bmp, null, Rect(0, 0, w, ht), null)
-                                                    h.unlockCanvasAndPost(canvas)
-                                                }
-                                                bmp.recycle()
-                                            }
-                                        }
-                                        Thread.sleep(100)
+                            @Volatile var surfaceW = 0
+                            @Volatile var surfaceH = 0
+                            @Volatile var sizeDirty = true
+                            @Volatile var renderedSeq = -1L
+                            @Volatile var failedSeq = -1L
+                            @Volatile var failedAtMs = 0L
+                            var renderThread: java.util.concurrent.ExecutorService? = null
+                            @Volatile var renderBusy = false
+                            // Reused per surface size (render thread only).
+                            var bitmap: Bitmap? = null
+                            var pixels: IntArray? = null
+
+                            val vsync = object : Choreographer.FrameCallback {
+                                override fun doFrame(frameTimeNanos: Long) {
+                                    if (!running) return
+                                    Choreographer.getInstance().postFrameCallback(this)
+                                    maybeRender()
+                                }
+                            }
+
+                            fun maybeRender() {
+                                if (renderBusy) return
+                                val w = surfaceW; val ht = surfaceH
+                                if (w <= 0 || ht <= 0) return
+                                val seq = PlutoNative.frameSeq(handle)
+                                if (seq < 0) {
+                                    Log.e(TAG, "frameSeq bad handle $handle")
+                                    return
+                                }
+                                val retryDue = seq == failedSeq &&
+                                    System.currentTimeMillis() - failedAtMs >= RETRY_MS
+                                if (seq == 0L) return // no frame yet; sizeDirty stays set
+                                if (!sizeDirty && seq == renderedSeq) return
+                                if (seq == failedSeq && !retryDue && !sizeDirty) return
+                                val exec = renderThread ?: return
+                                renderBusy = true
+                                exec.execute {
+                                    try {
+                                        renderOnce(w, ht, seq)
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "render failed seq=$seq ${w}x$ht", e)
+                                        failedSeq = seq
+                                        failedAtMs = System.currentTimeMillis()
+                                    } finally {
+                                        renderBusy = false
                                     }
-                                }.apply { start() }
+                                }
+                            }
+
+                            fun renderOnce(w: Int, ht: Int, seq: Long) {
+                                val rgba = PlutoNative.renderBitmap(handle, w, ht)
+                                if (rgba == null || rgba.size != w * ht * 4) {
+                                    Log.e(TAG, "renderBitmap null/wrong size seq=$seq " +
+                                        "${w}x$ht got=${rgba?.size}")
+                                    failedSeq = seq
+                                    failedAtMs = System.currentTimeMillis()
+                                    return
+                                }
+                                var bmp = bitmap
+                                var px = pixels
+                                if (bmp == null || bmp.width != w || bmp.height != ht) {
+                                    bmp?.recycle()
+                                    bmp = Bitmap.createBitmap(w, ht, Bitmap.Config.ARGB_8888)
+                                    px = IntArray(w * ht)
+                                    bitmap = bmp; pixels = px
+                                }
+                                for (i in px!!.indices) {
+                                    val o = i * 4
+                                    px[i] = (rgba[o + 3].toInt() and 0xff shl 24) or
+                                        (rgba[o].toInt() and 0xff shl 16) or
+                                        (rgba[o + 1].toInt() and 0xff shl 8) or
+                                        (rgba[o + 2].toInt() and 0xff)
+                                }
+                                bmp!!.setPixels(px, 0, w, 0, 0, w, ht)
+                                if (!running) return
+                                val canvas = surfaceHolder.lockCanvas()
+                                if (canvas == null) {
+                                    Log.w(TAG, "lockCanvas null seq=$seq")
+                                    failedSeq = seq
+                                    failedAtMs = System.currentTimeMillis()
+                                    return
+                                }
+                                try {
+                                    canvas.drawBitmap(bmp!!, null, Rect(0, 0, w, ht), null)
+                                } finally {
+                                    surfaceHolder.unlockCanvasAndPost(canvas)
+                                }
+                                renderedSeq = seq
+                                if (surfaceW == w && surfaceH == ht) sizeDirty = false
+                                failedSeq = -1L
+                            }
+
+                            override fun surfaceCreated(h: SurfaceHolder) {
+                                renderThread = Executors.newSingleThreadExecutor()
+                                running = true
+                                sizeDirty = true
+                                PlutoNative.navigate(handle, url)
+                                Choreographer.getInstance().postFrameCallback(vsync)
                             }
                             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
+                                surfaceW = w; surfaceH = ht
+                                sizeDirty = true
                                 PlutoNative.resize(handle, w, ht)
                             }
                             override fun surfaceDestroyed(h: SurfaceHolder) {
                                 running = false
-                                thread?.join(500)
+                                Choreographer.getInstance().removeFrameCallback(vsync)
+                                val exec = renderThread; renderThread = null
+                                exec?.shutdown()
+                                if (exec == null ||
+                                    exec.awaitTermination(500, TimeUnit.MILLISECONDS)) {
+                                    bitmap?.recycle(); bitmap = null; pixels = null
+                                } else {
+                                    Log.w(TAG, "render thread busy at destroy; bitmap not recycled")
+                                }
                             }
                         })
                         setOnTouchListener { _, e ->
