@@ -19,6 +19,7 @@ object PlutoNative {
 
     /** Latest frame as RGBA8 bytes (width*height*4), or null. */
     external fun renderBitmap(handle: Long, width: Int, height: Int): ByteArray?
-    external fun title(handle: Long): String
-    external fun currentUrl(handle: Long): String
+    /** Null only if the JNI string allocation fails. */
+    external fun title(handle: Long): String?
+    external fun currentUrl(handle: Long): String?
 }

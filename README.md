@@ -6,12 +6,17 @@ browser, infektedpc/pluto @ 4450646, tok-js default JS, QuickJS
 deopt/fallback). This project lives OUTSIDE the Pluto folder; Pluto is
 a dependency, never edited from here.
 
-Status: stage 2 in progress — engine wired in-process, JNI real,
-render-to-bitmap seam, host proof green. NOT device-proven yet.
+Status: stage 2 in progress — engine wired in-process, JNI real
+(10 symbols), render-to-bitmap seam, render-on-change shell
+(Choreographer vsync + core frame sequence; static page = zero
+renders, failed frames retry with 1s backoff), host proof green.
+NOT device-proven yet: assembleDebug + install proof run on a
+normal machine (see below).
 
 ## Layout
-- `core/` — Rust cdylib (`pluto-android-core`), JNI-facing API sketch:
-  create/destroy/navigate/resize/touch/key/render. Depends on Pluto
+- `core/` — Rust cdylib (`pluto-android-core`), JNI-facing API:
+  create/destroy/navigate/resize/touch/key/frameSeq/renderBitmap/
+  title/currentUrl. Depends on Pluto
   crates by path for now; TODO pin git rev 4450646 once a repo exists.
 - `app/` — Kotlin/Compose shell: URL bar, tab strip placeholder,
   SurfaceView for engine frames. Palette #2E2E2E / #434343 / #3E88FF /
@@ -48,18 +53,24 @@ downloads deleted). Override with PLUTO_ANDROID_TOOLCHAIN.
 - scripts/build-android.sh          # arm64 cdylib -> jniLibs
 - scripts/build-android.sh --apk    # + assembleDebug
 Android cdylib: builds clean for aarch64-linux-android
-(42M unstripped / 30M stripped, 9 JNI symbols). One upstream
+(42M unstripped / 30M stripped, 10 JNI symbols). One upstream
 blocker worked around without touching Pluto: desktop
 renderer_process.rs (x86_64 seccomp) does not compile for
 Android — scripts/prepare-vendor.py generates
 vendor/pluto-engine (symlinks + Android stub; tabs run
 in-process). rquickjs needs bindgen on Android (no prebuilt
 bindings); build script wires host libclang + NDK sysroot.
-APK: Gradle wrapper committed (written manually — sandbox
-kills Gradle daemon IPC: client connects, EOF 9ms after
-dispatch, every variant; daemon log stops at greeting).
-assembleDebug must run on a normal machine / Joel's box:
-scripts/build-android.sh --apk. Manifest+resources verified
+APK: gradlew committed (written manually — sandbox kills
+Gradle daemon IPC: client connects, EOF 9ms after dispatch,
+every variant; daemon log stops at greeting) but
+gradle-wrapper.jar is NOT in the repo, so ./gradlew alone
+fails on a fresh box. scripts/build-android.sh --apk handles
+this: it uses the wrapper when the jar exists, else a system
+gradle, else fails telling you to install Gradle 8.9 or run
+'gradle wrapper' once. It also preflights the NDK, generates
+vendor/pluto-engine when missing, and verifies the APK
+contains the arm64 core .so. assembleDebug must run on a
+normal machine / Joel's box. Manifest+resources verified
 with aapt2 link (package com.erinsahootie.plutoandroid,
 launchable .MainActivity). sdkmanager also cannot tunnel
 the sandbox proxy; SDK pieces installed from official zips.

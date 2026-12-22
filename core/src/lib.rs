@@ -23,6 +23,9 @@ use std::sync::{Arc, Mutex};
 
 pub struct Browser {
     url: String,
+    // Read via JNI title() / engine poll; dead in the
+    // non-engine skeleton build.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     title: String,
     width: i32,
     height: i32,
@@ -42,10 +45,28 @@ static BROWSERS: Mutex<Vec<Option<Box<Browser>>>> = Mutex::new(Vec::new());
 static FRAME_SEQS: Mutex<Vec<Option<Arc<AtomicU64>>>> = Mutex::new(Vec::new());
 
 fn frame_seq_counter(handle: i64) -> Option<Arc<AtomicU64>> {
+    if handle < 0 {
+        return None;
+    }
     FRAME_SEQS.lock().ok()?.get(handle as usize)?.clone()
 }
 
+/// Render-size sanity cap: wgpu's default max texture dimension
+/// is 8192 (exceeding it is a validation panic in the engine
+/// thread), and an unbounded w*h*4 is an OOM / overflow vector
+/// from a bogus surface size. Real surfaces are far below this.
+fn valid_render_size(width: i32, height: i32) -> bool {
+    width > 0
+        && height > 0
+        && width <= 8192
+        && height <= 8192
+        && (width as i64) * (height as i64) <= 32_000_000
+}
+
 fn with_browser<R>(handle: i64, f: impl FnOnce(&mut Browser) -> R) -> Option<R> {
+    if handle < 0 {
+        return None;
+    }
     let mut all = BROWSERS.lock().ok()?;
     let slot = all.get_mut(handle as usize)?;
     let browser = slot.as_mut()?;
@@ -87,8 +108,13 @@ impl Browser {
         if let Some(e) = &mut self.engine {
             e.poll(&mut self.url, &mut self.title);
         }
+        #[cfg(not(feature = "engine"))]
+        let _ = &self.url;
     }
     fn render_rgba(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
+        if width == 0 || height == 0 || width > 8192 || height > 8192 {
+            return None;
+        }
         self.poll();
         #[cfg(feature = "engine")]
         {
@@ -119,7 +145,12 @@ pub extern "C" fn pluto_android_create(width: i32, height: i32) -> i64 {
         all.push(Some(browser));
         all.len() - 1
     };
-    drop(all);
+    // Set the frame-seq slot while still holding BROWSERS, so a
+    // reused slot is never observable as a live browser with a
+    // missing/stale seq counter. Lock order is always
+    // BROWSERS -> FRAME_SEQS (destroy follows it too);
+    // frame_seq_counter takes FRAME_SEQS alone and never nests
+    // the other way, so this cannot deadlock.
     if let Ok(mut seqs) = FRAME_SEQS.lock() {
         if seqs.len() <= idx {
             seqs.resize_with(idx + 1, || None);
@@ -132,16 +163,30 @@ pub extern "C" fn pluto_android_create(width: i32, height: i32) -> i64 {
 /// # Safety: handle from pluto_android_create.
 #[no_mangle]
 pub extern "C" fn pluto_android_destroy(handle: i64) {
-    if let Ok(mut seqs) = FRAME_SEQS.lock() {
-        if let Some(slot) = seqs.get_mut(handle as usize) {
-            *slot = None;
-        }
+    if handle < 0 {
+        return;
     }
-    if let Ok(mut all) = BROWSERS.lock() {
-        if let Some(slot) = all.get_mut(handle as usize) {
-            *slot = None;
+    let taken = {
+        let Ok(mut all) = BROWSERS.lock() else { return };
+        // Same lock order as create: BROWSERS -> FRAME_SEQS.
+        // Removing the seq first means vsync sees -1 (bad
+        // handle) rather than a seq for a dying browser.
+        if let Ok(mut seqs) = FRAME_SEQS.lock() {
+            if let Some(slot) = seqs.get_mut(handle as usize) {
+                *slot = None;
+            }
         }
-    }
+        match all.get_mut(handle as usize) {
+            Some(slot) => slot.take(),
+            None => None,
+        }
+    };
+    // Drop outside the lock: Browser drop shuts down and joins
+    // the engine thread, which must not block other handles'
+    // navigate/resize/render behind BROWSERS. A render already
+    // in flight holds BROWSERS, so destroy still waits for it
+    // before taking the slot — no use-after-free.
+    drop(taken);
 }
 
 /// Frame sequence for `handle`: 0 before the first frame,
@@ -155,7 +200,8 @@ pub extern "C" fn pluto_android_frame_seq(handle: i64) -> i64 {
         .unwrap_or(-1)
 }
 
-/// # Safety: url must be a valid NUL-terminated UTF-8 string.
+/// # Safety
+/// `url` must be a valid NUL-terminated UTF-8 string, or null.
 #[no_mangle]
 pub unsafe extern "C" fn pluto_android_navigate(handle: i64, url: *const c_char) -> i32 {
     if url.is_null() {
@@ -170,7 +216,7 @@ pub extern "C" fn pluto_android_resize(handle: i64, width: i32, height: i32) {
     let _ = with_browser(handle, |b| b.resize(width, height));
 }
 
-/// Touch: MotionEvent action 0=down 1=up 2=move, page coords.
+/// Touch: MotionEvent action 0=down 1=up 2=move 3=cancel, page coords.
 #[no_mangle]
 pub extern "C" fn pluto_android_touch(handle: i64, action: i32, x: f32, y: f32) {
     let _ = with_browser(handle, |b| {
@@ -179,7 +225,7 @@ pub extern "C" fn pluto_android_touch(handle: i64, action: i32, x: f32, y: f32) 
             e.touch(action, x, y);
         }
         #[cfg(not(feature = "engine"))]
-        let _ = (action, x, y);
+        let _ = (b, action, x, y);
     });
 }
 
@@ -192,14 +238,15 @@ pub extern "C" fn pluto_android_key(handle: i64, codepoint: i32) {
             e.key(codepoint);
         }
         #[cfg(not(feature = "engine"))]
-        let _ = codepoint;
+        let _ = (b, codepoint);
     });
 }
 
 /// Returns 0 if a frame is available, 1 if nothing new, -1 error.
 /// Bitmap seam: see pluto_android_render_rgba. Vulkan surface
 /// presentation is the next stage.
-/// # Safety: window must outlive the call.
+/// # Safety
+/// `window` must outlive the call (currently unused).
 #[no_mangle]
 pub unsafe extern "C" fn pluto_android_render(handle: i64, _window: *mut c_void) -> i32 {
     with_browser(handle, |b| {
@@ -215,7 +262,8 @@ pub unsafe extern "C" fn pluto_android_render(handle: i64, _window: *mut c_void)
 
 /// Render latest frame as RGBA8 into `out`. Returns bytes
 /// written, 0 if no frame yet, -1 on error / small buffer.
-/// # Safety: `out` writable for `out_len` bytes.
+/// # Safety
+/// `out` must be writable for `out_len` bytes, or null.
 #[no_mangle]
 pub unsafe extern "C" fn pluto_android_render_rgba(
     handle: i64,
@@ -224,7 +272,7 @@ pub unsafe extern "C" fn pluto_android_render_rgba(
     out: *mut u8,
     out_len: i32,
 ) -> i32 {
-    if out.is_null() || width <= 0 || height <= 0 {
+    if out.is_null() || out_len < 0 || !valid_render_size(width, height) {
         return -1;
     }
     let need = (width as usize) * (height as usize) * 4;
@@ -353,6 +401,8 @@ mod engine {
             dark_theme: true,
             javascript: true,
             js_engine: JsEngineKind::QuickJs, // QuickJS-first: no Tok aarch64 yet
+            // Kept despite clippy needless_update: upstream
+            // EmbedConfig gaining a field must not break this.
             ..Default::default()
         };
         let (mut vw, mut vh) = (config.width, config.height);
@@ -396,7 +446,10 @@ mod engine {
                     use pluto_embed::{InputEvent, Modifiers, PointerKind};
                     let kind = match action {
                         0 => PointerKind::Down,
-                        1 => PointerKind::Up,
+                        // 1=up, 3=cancel: both release the
+                        // pointer, else a cancelled gesture
+                        // leaves it stuck down in the engine.
+                        1 | 3 => PointerKind::Up,
                         2 => PointerKind::Move,
                         _ => continue,
                     };
@@ -619,7 +672,7 @@ mod jni_bridge {
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_renderBitmap(
         env: JNIEnv, _class: JClass, handle: jlong, width: jint, height: jint,
     ) -> jbyteArray {
-        if width <= 0 || height <= 0 {
+        if !valid_render_size(width, height) {
             eprintln!("pluto-android: renderBitmap bad size {width}x{height}");
             return std::ptr::null_mut();
         }
@@ -683,6 +736,68 @@ mod tests {
         assert_eq!(pluto_android_frame_seq(h), -1, "destroyed handle");
         assert_eq!(pluto_android_frame_seq(9999), -1, "unknown handle");
         assert_eq!(unsafe { pluto_android_render(h, std::ptr::null_mut()) }, -1);
+    }
+
+    #[test]
+    fn bad_handles_are_safe() {
+        for h in [-1i64, -100, 9999] {
+            assert_eq!(pluto_android_frame_seq(h), -1);
+            assert_eq!(unsafe { pluto_android_render(h, std::ptr::null_mut()) }, -1);
+            pluto_android_resize(h, 100, 100);
+            pluto_android_touch(h, 0, 1.0, 2.0);
+            pluto_android_key(h, 65);
+            pluto_android_destroy(h); // must not panic / alias
+            let mut out = [0u8; 16];
+            assert_eq!(
+                unsafe { pluto_android_render_rgba(h, 2, 2, out.as_mut_ptr(), 16) },
+                -1
+            );
+        }
+        assert_eq!(
+            unsafe { pluto_android_navigate(0, std::ptr::null()) },
+            -1,
+            "null url"
+        );
+    }
+
+    #[test]
+    fn render_size_caps() {
+        assert!(valid_render_size(1080, 2400));
+        assert!(valid_render_size(8192, 100));
+        assert!(!valid_render_size(0, 100));
+        assert!(!valid_render_size(100, -1));
+        assert!(!valid_render_size(8193, 100));
+        assert!(!valid_render_size(8192, 8192), "pixel cap");
+        let h = pluto_android_create(800, 600);
+        let mut out = vec![0u8; 64];
+        for (w, ht, len) in [(0, 4, 64), (4, 0, 64), (8193, 4, 64), (4, 4, -1), (4, 4, 10)] {
+            assert_eq!(
+                unsafe { pluto_android_render_rgba(h, w, ht, out.as_mut_ptr(), len) },
+                -1,
+                "reject {w}x{ht} len={len}"
+            );
+        }
+        assert_eq!(
+            unsafe { pluto_android_render_rgba(h, 4, 4, std::ptr::null_mut(), 64) },
+            -1,
+            "null out"
+        );
+        pluto_android_destroy(h);
+    }
+
+    #[test]
+    fn slot_reuse_resets_frame_seq() {
+        let h1 = pluto_android_create(800, 600);
+        assert!(h1 >= 0);
+        pluto_android_destroy(h1);
+        assert_eq!(pluto_android_frame_seq(h1), -1);
+        // Next create may reuse the slot; either way its seq
+        // starts at 0 (no frame yet), never a stale counter.
+        let h2 = pluto_android_create(800, 600);
+        assert!(h2 >= 0);
+        assert_eq!(pluto_android_frame_seq(h2), 0);
+        pluto_android_destroy(h2);
+        assert_eq!(pluto_android_frame_seq(h2), -1);
     }
 
     /// In-process engine proof: local HTTP page -> navigate ->

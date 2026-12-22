@@ -22,6 +22,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 
 // Pluto palette (house theme).
@@ -43,17 +44,24 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         handle = PlutoNative.create(1080, 2400)
+        if (handle < 0) Log.e(TAG, "PlutoNative.create failed")
         setContent { PlutoChrome() }
     }
 
     override fun onDestroy() {
         if (handle >= 0) PlutoNative.destroy(handle)
+        // Reset so a stale handle cannot alias a later browser
+        // reusing this slot in-process.
+        handle = -1
         super.onDestroy()
     }
 
     @Composable
     private fun PlutoChrome() {
         var url by remember { mutableStateOf("https://example.com") }
+        // AndroidView factory runs once; read the URL through
+        // this state so surfaceCreated never sees a stale value.
+        val urlState = rememberUpdatedState(url)
         var tabs by remember { mutableStateOf(listOf("Example")) }
         Column(Modifier.fillMaxSize().background(PlutoBg)) {
             // Tab strip placeholder.
@@ -115,6 +123,15 @@ class MainActivity : ComponentActivity() {
                             @Volatile var renderedSeq = -1L
                             @Volatile var failedSeq = -1L
                             @Volatile var failedAtMs = 0L
+                            @Volatile var failedW = 0
+                            @Volatile var failedH = 0
+                            @Volatile var badHandleLogged = false
+                            @Volatile var navigatedOnce = false
+                            // Bumped on surfaceDestroyed so a render
+                            // still in flight for the old surface
+                            // cannot post into / mark clean the new
+                            // one.
+                            @Volatile var surfaceGen = 0
                             var renderThread: java.util.concurrent.ExecutorService? = null
                             @Volatile var renderBusy = false
                             // Reused per surface size (render thread only).
@@ -125,8 +142,23 @@ class MainActivity : ComponentActivity() {
                                 override fun doFrame(frameTimeNanos: Long) {
                                     if (!running) return
                                     Choreographer.getInstance().postFrameCallback(this)
-                                    maybeRender()
+                                    try {
+                                        maybeRender()
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "maybeRender failed", e)
+                                    }
                                 }
+                            }
+
+                            // Record a failed frame for retry backoff.
+                            // Stale-generation failures are dropped:
+                            // they must not back off the new surface.
+                            fun markFailed(seq: Long, w: Int, ht: Int, gen: Int) {
+                                if (gen != surfaceGen) return
+                                failedSeq = seq
+                                failedAtMs = System.currentTimeMillis()
+                                failedW = w
+                                failedH = ht
                             }
 
                             fun maybeRender() {
@@ -135,36 +167,57 @@ class MainActivity : ComponentActivity() {
                                 if (w <= 0 || ht <= 0) return
                                 val seq = PlutoNative.frameSeq(handle)
                                 if (seq < 0) {
-                                    Log.e(TAG, "frameSeq bad handle $handle")
+                                    // Log once per surface, not 60x/sec:
+                                    // a bad handle does not heal itself.
+                                    if (!badHandleLogged) {
+                                        badHandleLogged = true
+                                        Log.e(TAG, "frameSeq bad handle $handle")
+                                    }
                                     return
                                 }
                                 val retryDue = seq == failedSeq &&
                                     System.currentTimeMillis() - failedAtMs >= RETRY_MS
                                 if (seq == 0L) return // no frame yet; sizeDirty stays set
                                 if (!sizeDirty && seq == renderedSeq) return
-                                if (seq == failedSeq && !retryDue && !sizeDirty) return
+                                // Backoff applies even while sizeDirty:
+                                // a failed render never clears it, so
+                                // exempting sizeDirty here retried a
+                                // broken first frame every vsync. A
+                                // resize to a NEW size still retries
+                                // once immediately (failed size differs);
+                                // if that fails too, backoff resumes.
+                                if (seq == failedSeq && !retryDue &&
+                                    w == failedW && ht == failedH) return
                                 val exec = renderThread ?: return
+                                val gen = surfaceGen
                                 renderBusy = true
-                                exec.execute {
-                                    try {
-                                        renderOnce(w, ht, seq)
-                                    } catch (e: Exception) {
-                                        Log.e(TAG, "render failed seq=$seq ${w}x$ht", e)
-                                        failedSeq = seq
-                                        failedAtMs = System.currentTimeMillis()
-                                    } finally {
-                                        renderBusy = false
+                                try {
+                                    exec.execute {
+                                        try {
+                                            renderOnce(w, ht, seq, gen)
+                                        } catch (e: Exception) {
+                                            Log.e(TAG, "render failed seq=$seq ${w}x$ht", e)
+                                            markFailed(seq, w, ht, gen)
+                                        } finally {
+                                            renderBusy = false
+                                        }
                                     }
+                                } catch (e: RejectedExecutionException) {
+                                    // surfaceDestroyed shut the executor
+                                    // down between the null check and
+                                    // execute(); do not wedge renderBusy.
+                                    renderBusy = false
+                                    Log.w(TAG, "render rejected, executor gone")
                                 }
                             }
 
-                            fun renderOnce(w: Int, ht: Int, seq: Long) {
+                            fun renderOnce(w: Int, ht: Int, seq: Long, gen: Int) {
+                                if (!running || gen != surfaceGen) return
                                 val rgba = PlutoNative.renderBitmap(handle, w, ht)
                                 if (rgba == null || rgba.size != w * ht * 4) {
                                     Log.e(TAG, "renderBitmap null/wrong size seq=$seq " +
                                         "${w}x$ht got=${rgba?.size}")
-                                    failedSeq = seq
-                                    failedAtMs = System.currentTimeMillis()
+                                    markFailed(seq, w, ht, gen)
                                     return
                                 }
                                 var bmp = bitmap
@@ -183,12 +236,11 @@ class MainActivity : ComponentActivity() {
                                         (rgba[o + 2].toInt() and 0xff)
                                 }
                                 bmp!!.setPixels(px, 0, w, 0, 0, w, ht)
-                                if (!running) return
+                                if (!running || gen != surfaceGen) return
                                 val canvas = surfaceHolder.lockCanvas()
                                 if (canvas == null) {
                                     Log.w(TAG, "lockCanvas null seq=$seq")
-                                    failedSeq = seq
-                                    failedAtMs = System.currentTimeMillis()
+                                    markFailed(seq, w, ht, gen)
                                     return
                                 }
                                 try {
@@ -196,6 +248,7 @@ class MainActivity : ComponentActivity() {
                                 } finally {
                                     surfaceHolder.unlockCanvasAndPost(canvas)
                                 }
+                                if (gen != surfaceGen) return
                                 renderedSeq = seq
                                 if (surfaceW == w && surfaceH == ht) sizeDirty = false
                                 failedSeq = -1L
@@ -205,7 +258,16 @@ class MainActivity : ComponentActivity() {
                                 renderThread = Executors.newSingleThreadExecutor()
                                 running = true
                                 sizeDirty = true
-                                PlutoNative.navigate(handle, url)
+                                badHandleLogged = false
+                                // Navigate once only: recreating the
+                                // surface (background/foreground) must
+                                // not reload the page and lose state.
+                                // A failed navigate (bad handle) stays
+                                // un-navigated and retries next create.
+                                if (!navigatedOnce &&
+                                    PlutoNative.navigate(handle, urlState.value) == 0) {
+                                    navigatedOnce = true
+                                }
                                 Choreographer.getInstance().postFrameCallback(vsync)
                             }
                             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
@@ -214,6 +276,8 @@ class MainActivity : ComponentActivity() {
                                 PlutoNative.resize(handle, w, ht)
                             }
                             override fun surfaceDestroyed(h: SurfaceHolder) {
+                                // Invalidate any in-flight render first.
+                                surfaceGen++
                                 running = false
                                 Choreographer.getInstance().removeFrameCallback(vsync)
                                 val exec = renderThread; renderThread = null
