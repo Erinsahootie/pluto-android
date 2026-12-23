@@ -1,7 +1,11 @@
 package com.erinsahootie.plutoandroid
 
 import android.graphics.Bitmap
-import android.graphics.Rect
+import android.graphics.Matrix
+import android.graphics.Paint
+import android.view.GestureDetector
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.os.Bundle
 import android.util.Log
 import android.view.Choreographer
@@ -18,6 +22,7 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.input.ImeAction
@@ -26,6 +31,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import kotlin.math.roundToInt
 
 // Pluto palette (house theme).
 val PlutoBg = Color(0xFF2E2E2E)
@@ -33,6 +39,54 @@ val PlutoHover = Color(0xFF434343)
 val PlutoAccent = Color(0xFF3E88FF)
 val PlutoAccentSoft = Color(0xFFA1C0EB)
 val PlutoPurple = Color(0xFFCF7DFF)
+
+/**
+ * Pinch-zoom transform over the rendered frame, plus the
+ * display density used for the engine viewport.
+ *
+ * Two different scales, do not conflate:
+ *  - density: engine viewport = surface / density, so CSS
+ *    pixels are density-independent (mobile width ~400dp,
+ *    readable text) while renderBitmap still renders at
+ *    full surface pixels (core scale = width/viewport), so
+ *    text stays crisp. Without this the viewport was the
+ *    raw 1080px surface and pages rendered tiny-desktop.
+ *  - scale/pan: visual pinch zoom (1x..5x) applied as a
+ *    canvas matrix over the last frame; no engine relayout,
+ *    redraw reuses the cached bitmap. Double-tap toggles
+ *    2.5x / reset, Unzoom button resets.
+ */
+class ZoomState {
+    @Volatile var scale = 1f
+    @Volatile var panX = 0f
+    @Volatile var panY = 0f
+    @Volatile var dirty = false
+    @Volatile var density = 1f
+
+    fun clampPan(w: Int, h: Int) {
+        panX = panX.coerceIn(w - w * scale, 0f)
+        panY = panY.coerceIn(h - h * scale, 0f)
+    }
+    /** Zoom keeping the focal point stationary on screen. */
+    fun setScale(newScale: Float, fx: Float, fy: Float, w: Int, h: Int) {
+        val ns = newScale.coerceIn(1f, 5f)
+        if (ns == scale) return
+        val ratio = ns / scale
+        panX = fx - (fx - panX) * ratio
+        panY = fy - (fy - panY) * ratio
+        scale = ns
+        clampPan(w, h)
+        dirty = true
+    }
+    fun panBy(dx: Float, dy: Float, w: Int, h: Int) {
+        panX += dx; panY += dy
+        clampPan(w, h)
+        dirty = true
+    }
+    fun reset() {
+        scale = 1f; panX = 0f; panY = 0f; dirty = true
+    }
+}
 
 class MainActivity : ComponentActivity() {
     companion object {
@@ -70,6 +124,9 @@ class MainActivity : ComponentActivity() {
         var status by remember { mutableStateOf("Loading https://example.com …") }
         var loading by remember { mutableStateOf(true) }
         val activeTabState = rememberUpdatedState(activeTab)
+        val zoomState = remember { ZoomState() }
+        var zoomUi by remember { mutableFloatStateOf(1f) }
+        val setZoomUi = rememberUpdatedState<(Float) -> Unit>({ zoomUi = it })
         fun go(u: String) {
             loading = true; status = "Loading $u …"
             val r = PlutoNative.navigate(handle, u)
@@ -156,6 +213,7 @@ class MainActivity : ComponentActivity() {
                     .padding(horizontal = 12.dp, vertical = 8.dp))
             // Web content: engine frame (RGBA bitmap seam) blitted
             // into the SurfaceView. Vulkan surface is next stage.
+            Box(Modifier.fillMaxSize().padding(top = 8.dp)) {
             AndroidView(
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
@@ -238,7 +296,8 @@ class MainActivity : ComponentActivity() {
                                     }
                                     return // no frame yet; sizeDirty stays set
                                 }
-                                if (!sizeDirty && seq == renderedSeq) return
+                                val fetchNeeded = sizeDirty || seq != renderedSeq
+                                if (!fetchNeeded && !zoomState.dirty) return
                                 // Backoff applies even while sizeDirty:
                                 // a failed render never clears it, so
                                 // exempting sizeDirty here retried a
@@ -246,7 +305,7 @@ class MainActivity : ComponentActivity() {
                                 // resize to a NEW size still retries
                                 // once immediately (failed size differs);
                                 // if that fails too, backoff resumes.
-                                if (seq == failedSeq && !retryDue &&
+                                if (fetchNeeded && seq == failedSeq && !retryDue &&
                                     w == failedW && ht == failedH) return
                                 val exec = renderThread ?: return
                                 val gen = surfaceGen
@@ -254,7 +313,7 @@ class MainActivity : ComponentActivity() {
                                 try {
                                     exec.execute {
                                         try {
-                                            renderOnce(w, ht, seq, gen)
+                                            renderOnce(w, ht, seq, gen, fetchNeeded)
                                         } catch (e: Exception) {
                                             Log.e(TAG, "render failed seq=$seq ${w}x$ht", e)
                                             markFailed(seq, w, ht, gen)
@@ -271,8 +330,18 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
 
-                            fun renderOnce(w: Int, ht: Int, seq: Long, gen: Int) {
+                            fun renderOnce(w: Int, ht: Int, seq: Long, gen: Int, fetch: Boolean) {
                                 if (!running || gen != surfaceGen) return
+                                val zScale = zoomState.scale
+                                val zPanX = zoomState.panX
+                                val zPanY = zoomState.panY
+                                if (!fetch && bitmap != null &&
+                                    bitmap!!.width == w && bitmap!!.height == ht) {
+                                    // Zoom-only redraw: reuse the
+                                    // cached frame, no engine render.
+                                    drawFrame(w, ht, seq, gen, zScale, zPanX, zPanY)
+                                    return
+                                }
                                 val rgba = PlutoNative.renderBitmap(handle, w, ht)
                                 if (rgba == null || rgba.size != w * ht * 4) {
                                     Log.e(TAG, "renderBitmap null/wrong size seq=$seq " +
@@ -296,6 +365,16 @@ class MainActivity : ComponentActivity() {
                                         (rgba[o + 2].toInt() and 0xff)
                                 }
                                 bmp!!.setPixels(px, 0, w, 0, 0, w, ht)
+                                drawFrame(w, ht, seq, gen, zScale, zPanX, zPanY)
+                                if (gen != surfaceGen) return
+                                renderedSeq = seq
+                                if (surfaceW == w && surfaceH == ht) sizeDirty = false
+                                failedSeq = -1L
+                            }
+
+                            fun drawFrame(w: Int, ht: Int, seq: Long, gen: Int,
+                                          zScale: Float, zPanX: Float, zPanY: Float) {
+                                val bmp = bitmap ?: return
                                 if (!running || gen != surfaceGen) return
                                 val canvas = surfaceHolder.lockCanvas()
                                 if (canvas == null) {
@@ -304,7 +383,12 @@ class MainActivity : ComponentActivity() {
                                     return
                                 }
                                 try {
-                                    canvas.drawBitmap(bmp!!, null, Rect(0, 0, w, ht), null)
+                                    canvas.drawColor(android.graphics.Color.BLACK)
+                                    val m = Matrix()
+                                    m.postScale(zScale, zScale)
+                                    m.postTranslate(zPanX, zPanY)
+                                    canvas.drawBitmap(bmp, m,
+                                        Paint(Paint.FILTER_BITMAP_FLAG))
                                 } finally {
                                     surfaceHolder.unlockCanvasAndPost(canvas)
                                 }
@@ -313,9 +397,11 @@ class MainActivity : ComponentActivity() {
                                     firstRenderLogged = true
                                     Log.i(TAG, "first frame drawn seq=$seq ${w}x$ht")
                                 }
-                                renderedSeq = seq
-                                if (surfaceW == w && surfaceH == ht) sizeDirty = false
-                                failedSeq = -1L
+                                // Clear only if zoom did not move
+                                // again while we were drawing.
+                                if (zoomState.scale == zScale &&
+                                    zoomState.panX == zPanX &&
+                                    zoomState.panY == zPanY) zoomState.dirty = false
                             }
 
                             override fun surfaceCreated(h: SurfaceHolder) {
@@ -337,10 +423,19 @@ class MainActivity : ComponentActivity() {
                                 Choreographer.getInstance().postFrameCallback(vsync)
                             }
                             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
-                                Log.i(TAG, "surfaceChanged ${w}x$ht")
+                                // Engine viewport in dp, not raw
+                                // pixels: mobile-width layout,
+                                // readable text, crisp render.
+                                val density = resources.displayMetrics.density
+                                    .coerceIn(1f, 4f)
+                                zoomState.density = density
+                                zoomState.clampPan(w, ht)
+                                val vw = (w / density).roundToInt().coerceAtLeast(1)
+                                val vh = (ht / density).roundToInt().coerceAtLeast(1)
+                                Log.i(TAG, "surfaceChanged ${w}x$ht density=$density viewport=${vw}x$vh")
                                 surfaceW = w; surfaceH = ht
                                 sizeDirty = true
-                                PlutoNative.resize(handle, w, ht)
+                                PlutoNative.resize(handle, vw, vh)
                             }
                             override fun surfaceDestroyed(h: SurfaceHolder) {
                                 // Invalidate any in-flight render first.
@@ -357,13 +452,78 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         })
+                        val scaleDetector = ScaleGestureDetector(ctx,
+                            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                                override fun onScale(d: ScaleGestureDetector): Boolean {
+                                    zoomState.setScale(zoomState.scale * d.scaleFactor,
+                                        d.focusX, d.focusY, width, height)
+                                    setZoomUi.value(zoomState.scale)
+                                    return true
+                                }
+                            })
+                        val tapDetector = GestureDetector(ctx,
+                            object : GestureDetector.SimpleOnGestureListener() {
+                                override fun onDoubleTap(e: MotionEvent): Boolean {
+                                    if (zoomState.scale > 1.01f) zoomState.reset()
+                                    else zoomState.setScale(2.5f, e.x, e.y, width, height)
+                                    setZoomUi.value(zoomState.scale)
+                                    Log.i(TAG, "double-tap zoom=${zoomState.scale}")
+                                    return true
+                                }
+                            })
+                        var lastX = 0f; var lastY = 0f
+                        var downX = 0f; var downY = 0f; var downAt = 0L
+                        fun engineTouch(action: Int, x: Float, y: Float) {
+                            // Screen px -> frame px -> CSS px.
+                            val ex = (x - zoomState.panX) / zoomState.scale / zoomState.density
+                            val ey = (y - zoomState.panY) / zoomState.scale / zoomState.density
+                            PlutoNative.touch(handle, action, ex, ey)
+                        }
                         setOnTouchListener { _, e ->
-                            PlutoNative.touch(handle, e.actionMasked, e.x, e.y); true
+                            scaleDetector.onTouchEvent(e)
+                            tapDetector.onTouchEvent(e)
+                            if (e.pointerCount > 1 || scaleDetector.isInProgress) {
+                                true // pinch: do not forward to page
+                            } else if (zoomState.scale > 1.01f) {
+                                // Zoomed: drag pans; a short still
+                                // tap still clicks through.
+                                when (e.actionMasked) {
+                                    MotionEvent.ACTION_DOWN -> {
+                                        lastX = e.x; lastY = e.y
+                                        downX = e.x; downY = e.y
+                                        downAt = e.eventTime
+                                    }
+                                    MotionEvent.ACTION_MOVE -> {
+                                        zoomState.panBy(e.x - lastX, e.y - lastY,
+                                            width, height)
+                                        lastX = e.x; lastY = e.y
+                                    }
+                                    MotionEvent.ACTION_UP -> {
+                                        val dx = e.x - downX; val dy = e.y - downY
+                                        if (dx * dx + dy * dy < 24f * 24f &&
+                                            e.eventTime - downAt < 300) {
+                                            engineTouch(0, e.x, e.y)
+                                            engineTouch(1, e.x, e.y)
+                                        }
+                                    }
+                                }
+                                true
+                            } else {
+                                engineTouch(e.actionMasked, e.x, e.y); true
+                            }
                         }
                     }
                 },
-                modifier = Modifier.fillMaxSize().padding(top = 8.dp)
+                modifier = Modifier.fillMaxSize()
             )
+            if (zoomUi > 1.01f) {
+                Button(
+                    onClick = { zoomState.reset(); zoomUi = 1f },
+                    colors = ButtonDefaults.buttonColors(containerColor = PlutoAccent),
+                    modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)
+                ) { Text("Unzoom (${(zoomUi * 100).roundToInt()}%)") }
+            }
+            }
         }
     }
 }

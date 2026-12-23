@@ -179,6 +179,9 @@ impl Browser {
         }
     }
     fn resize(&mut self, width: i32, height: i32) {
+        // Viewport is CSS px (surface / density from Kotlin);
+        // renderBitmap size is surface px, scale is the ratio.
+        plog!("resize viewport {width}x{height}");
         self.width = width;
         self.height = height;
         #[cfg(feature = "engine")]
