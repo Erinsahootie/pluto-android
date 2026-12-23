@@ -310,7 +310,8 @@ class MainActivity : ComponentActivity() {
             // content Box). Tabs button: tap toggles, swipe
             // down reveals / swipe up hides, mouse hover
             // reveals. Large text for readability.
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically) {
                 Surface(
                     color = if (tabsVisible) PlutoAccent else PlutoHover,
                     shape = RoundedCornerShape(8.dp),
@@ -361,27 +362,32 @@ class MainActivity : ComponentActivity() {
                         if (tabs.size > 1) " (${tabs.size})" else "",
                         color = Color.White, fontSize = 18.sp,
                         modifier = Modifier.padding(
-                            horizontal = 12.dp, vertical = 10.dp))
+                            horizontal = 12.dp, vertical = 6.dp))
                 }
                 OutlinedTextField(
                     value = url, onValueChange = { url = it },
                     singleLine = true,
+                    textStyle = LocalTextStyle.current.copy(fontSize = 16.sp),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                     keyboardActions = KeyboardActions(onGo = {
                         go(url); hideTabs("Go") }),
+                    trailingIcon = {
+                        IconButton(
+                            onClick = { go(url); hideTabs("Go") },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Text("→", color = Color(0xFF9E9E9E),
+                                fontSize = 22.sp)
+                        }
+                    },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = PlutoAccent,
                         unfocusedBorderColor = PlutoHover,
                         focusedTextColor = Color.White,
                         unfocusedTextColor = Color.White
                     ),
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).height(44.dp)
                 )
-                Button(
-                    onClick = { go(url); hideTabs("Go") },
-                    colors = ButtonDefaults.buttonColors(containerColor = PlutoAccent),
-                    modifier = Modifier.padding(start = 8.dp)
-                ) { Text("Go") }
             }
             // Loading bar + status live at the bottom of the
             // content (overlay below), only while fetching /
