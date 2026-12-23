@@ -41,3 +41,14 @@ jni = { version = "0.21", optional = true }
 [target.'cfg(target_os = "android")'.dependencies]
 rquickjs = { version = "0.14", features = ["futures", "macro", "loader", "bindgen"], optional = true }
 
+# fontdb 0.23 load_system_fonts() has no Android branch, so
+# every cosmic-text FontSystem (layout workers, canvas,
+# paint) starts empty on device and shaping panics
+# "no default font found" — black canvas, dead layout actor
+# (logcat 2026-12-22). Vendored copy adds the Android branch:
+# scan /system/fonts (+product/system_ext), register bundled
+# Sightline as guaranteed fallback, map generic families to
+# faces present on device. See patches/fontdb/Cargo.toml.
+[patch.crates-io]
+fontdb = { path = "patches/fontdb" }
+

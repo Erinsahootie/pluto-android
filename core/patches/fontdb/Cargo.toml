@@ -1,0 +1,44 @@
+# Vendored fontdb 0.23.0 (MIT, see LICENSE) with one local
+# patch: load_system_fonts() gains an Android branch.
+# Upstream 0.23 excludes Android entirely, so every
+# cosmic-text FontSystem on device starts with an empty
+# database and shaping panics "no default font found"
+# (logcat 2026-12-22, black canvas, layout actor dead).
+# Wired in via [patch.crates-io] in core/Cargo.toml.
+# Drop this copy when upstream loads Android system fonts.
+[package]
+name = "fontdb"
+version = "0.23.0"
+authors = ["Yevhenii Reizner <razrfalcon@gmail.com>"]
+edition = "2018"
+description = "A simple, in-memory font database with CSS-like queries."
+documentation = "https://docs.rs/fontdb/"
+readme = "README.md"
+repository = "https://github.com/RazrFalcon/fontdb"
+license = "MIT"
+keywords = ["font", "db", "css", "truetype", "ttf"]
+categories = ["text-processing"]
+rust-version = "1.60"
+
+[dependencies]
+log = "0.4"
+memmap2 = { version = "0.9", optional = true }
+slotmap = { version = "1.0.6", default-features = false }
+tinyvec = { version = "1.6.0", features = ["alloc"] }
+
+[dependencies.ttf-parser]
+version = "0.25"
+default-features = false
+features = ["opentype-layout", "apple-layout", "variable-fonts", "glyph-names", "no-std-float"]
+
+[target.'cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))'.dependencies]
+fontconfig-parser = { version = "0.5", optional = true, default-features = false }
+
+[features]
+default = ["std", "fs", "memmap", "fontconfig"]
+std = ["ttf-parser/std"]
+fs = ["std"]
+memmap = ["fs", "memmap2"]
+fontconfig = ["fontconfig-parser", "fs"]
+
+[workspace]
