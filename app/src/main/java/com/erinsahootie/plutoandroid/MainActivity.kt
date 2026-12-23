@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.Paint
 import android.view.GestureDetector
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
@@ -774,8 +775,8 @@ class MainActivity : ComponentActivity() {
                         }
                         fun isMouseEvent(e: MotionEvent): Boolean =
                             e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE ||
-                                (e.source and MotionEvent.SOURCE_MOUSE) ==
-                                    MotionEvent.SOURCE_MOUSE
+                                (e.source and InputDevice.SOURCE_MOUSE) ==
+                                    InputDevice.SOURCE_MOUSE
                         // Mouse hover / wheel never reach the
                         // touch listener. Detecting either pins
                         // the scrollbar visible; the wheel also
