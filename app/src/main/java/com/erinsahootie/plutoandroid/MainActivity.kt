@@ -15,12 +15,19 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -31,11 +38,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -124,6 +133,14 @@ class MainActivity : ComponentActivity() {
         // fades this long after the last scroll activity.
         // Once mouse input is detected it stays visible.
         private const val SCROLLBAR_HIDE_MS = 1200L
+        // Tab strip auto-hide: it slides down from the top
+        // on an event (Tabs button tap / swipe down, swipe
+        // down from the content top edge at scroll-top,
+        // mouse hover at the top) and slides back up this
+        // long after the last tab interaction, unless the
+        // mouse is hovering it. Page drag-scroll hides it
+        // immediately. The address bar never hides.
+        private const val TABS_HIDE_MS = 4000L
     }
     private var handle: Long = -1
 
@@ -179,6 +196,43 @@ class MainActivity : ComponentActivity() {
         }
         val scrollbarAlpha by animateFloatAsState(
             if (scrollbarVisible) 1f else 0f, tween(250))
+        // Tab strip auto-hide (see TABS_HIDE_MS). Starts
+        // visible so it is discoverable, then slides up.
+        // It is an overlay over the content top, NOT in
+        // the Column: showing/hiding must not resize the
+        // SurfaceView, or every toggle would send the
+        // engine a resize + full re-layout (the rotation
+        // thrash). Address bar stays in the Column, always
+        // accessible; tabs slide down from under it.
+        var tabsVisible by remember { mutableStateOf(true) }
+        var tabsInteractAt by remember {
+            mutableLongStateOf(System.currentTimeMillis()) }
+        var tabsHover by remember { mutableStateOf(false) }
+        fun showTabs(why: String) {
+            if (!tabsVisible) Log.i(TAG, "tabs show ($why)")
+            tabsVisible = true
+            tabsInteractAt = System.currentTimeMillis()
+        }
+        fun hideTabs(why: String) {
+            if (tabsVisible) Log.i(TAG, "tabs hide ($why)")
+            tabsVisible = false
+        }
+        LaunchedEffect(tabsVisible, tabsInteractAt, tabsHover,
+            scrollInteracting) {
+            if (!tabsVisible) return@LaunchedEffect
+            if (scrollInteracting) {
+                hideTabs("page scroll")
+                return@LaunchedEffect
+            }
+            if (tabsHover) return@LaunchedEffect
+            delay(TABS_HIDE_MS)
+            hideTabs("auto-hide")
+        }
+        // For the SurfaceView factory (top-edge swipe /
+        // mouse hover at the content top reveal the tabs).
+        val onRevealTabs = rememberUpdatedState<() -> Unit>({
+            showTabs("top edge")
+        })
         // Callbacks for the SurfaceView factory (touch /
         // hover / generic-motion listeners live there).
         val onMouseDetected = rememberUpdatedState<() -> Unit>({
@@ -251,34 +305,70 @@ class MainActivity : ComponentActivity() {
         }
         Column(Modifier.fillMaxSize().background(PlutoBg)
             .windowInsetsPadding(WindowInsets.systemBars)) {
-            // Tab strip placeholder.
-            Row(Modifier.fillMaxWidth().padding(8.dp)) {
-                tabs.forEachIndexed { i, title ->
-                    val active = i == activeTab
-                    Surface(
-                        color = if (active) PlutoAccent else PlutoHover,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier.padding(end = 6.dp)
-                            .border(if (active) 3.dp else 0.dp, Color.White, RoundedCornerShape(8.dp))
-                            .clickable { activeTab = i }
-                    ) {
-                        Text((if (active) "▶ " else "") + title, color = Color.White,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
-                    }
+            // URL bar. Always visible/accessible; the tab
+            // strip auto-hides as an overlay below it (see
+            // content Box). Tabs button: tap toggles, swipe
+            // down reveals / swipe up hides, mouse hover
+            // reveals. Large text for readability.
+            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 8.dp)) {
+                Surface(
+                    color = if (tabsVisible) PlutoAccent else PlutoHover,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.padding(end = 8.dp)
+                        .border(2.dp, Color.White, RoundedCornerShape(8.dp))
+                        .pointerInput(Unit) {
+                            detectTapGestures(onTap = {
+                                if (tabsVisible) hideTabs("Tabs tap")
+                                else showTabs("Tabs tap")
+                            })
+                        }
+                        .pointerInput(Unit) {
+                            var totalY = 0f
+                            detectVerticalDragGestures(
+                                onDragStart = { totalY = 0f },
+                                onVerticalDrag = { change, dy ->
+                                    change.consume(); totalY += dy
+                                },
+                                onDragEnd = {
+                                    if (totalY > 40f) showTabs("Tabs swipe down")
+                                    else if (totalY < -40f) hideTabs("Tabs swipe up")
+                                })
+                        }
+                        .pointerInput(Unit) {
+                            awaitPointerEventScope {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    if (ev.changes.none {
+                                            it.type == PointerType.Mouse })
+                                        continue
+                                    when (ev.type) {
+                                        PointerEventType.Enter -> {
+                                            tabsHover = true
+                                            showTabs("mouse hover Tabs")
+                                        }
+                                        PointerEventType.Exit -> {
+                                            tabsHover = false
+                                            tabsInteractAt =
+                                                System.currentTimeMillis()
+                                        }
+                                        else -> {}
+                                    }
+                                }
+                            }
+                        }
+                ) {
+                    Text((if (tabsVisible) "▲ Tabs" else "▼ Tabs") +
+                        if (tabs.size > 1) " (${tabs.size})" else "",
+                        color = Color.White, fontSize = 18.sp,
+                        modifier = Modifier.padding(
+                            horizontal = 12.dp, vertical = 10.dp))
                 }
-                TextButton(onClick = {
-                    tabs = tabs + "New tab"; activeTab = tabs.lastIndex; go(url)
-                }) {
-                    Text("+", color = PlutoPurple)
-                }
-            }
-            // URL bar.
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
                 OutlinedTextField(
                     value = url, onValueChange = { url = it },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(onGo = { go(url) }),
+                    keyboardActions = KeyboardActions(onGo = {
+                        go(url); hideTabs("Go") }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = PlutoAccent,
                         unfocusedBorderColor = PlutoHover,
@@ -288,17 +378,14 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.weight(1f)
                 )
                 Button(
-                    onClick = { go(url) },
+                    onClick = { go(url); hideTabs("Go") },
                     colors = ButtonDefaults.buttonColors(containerColor = PlutoAccent),
                     modifier = Modifier.padding(start = 8.dp)
                 ) { Text("Go") }
             }
-            if (loading) LinearProgressIndicator(
-                color = PlutoAccent, trackColor = PlutoHover,
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp))
-            Text(status, color = Color.White,
-                modifier = Modifier.fillMaxWidth().background(PlutoHover)
-                    .padding(horizontal = 12.dp, vertical = 8.dp))
+            // Loading bar + status live at the bottom of the
+            // content (overlay below), only while fetching /
+            // actively loading, small. Nothing at rest.
             // Web content: engine frame (RGBA bitmap seam) blitted
             // into the SurfaceView. Vulkan surface is next stage.
             Box(Modifier.fillMaxSize().padding(top = 8.dp)) {
@@ -736,6 +823,13 @@ class MainActivity : ComponentActivity() {
                         // tap still clicks through. Fling keeps
                         // scrolling with decaying velocity.
                         var dragScrolling = false
+                        // Swipe down from the content top edge
+                        // (at scroll-top, where a downward
+                        // drag cannot scroll the page anyway)
+                        // slides the tabs out instead of
+                        // scrolling; the rest of that gesture
+                        // is suppressed.
+                        var edgeReveal = false
                         var velocity: VelocityTracker? = null
                         var flingVelY = 0f
                         var flingVelX = 0f
@@ -782,7 +876,13 @@ class MainActivity : ComponentActivity() {
                         // the scrollbar visible; the wheel also
                         // scrolls the page (CSS px per notch).
                         setOnHoverListener { _, e ->
-                            if (isMouseEvent(e)) onMouseDetected.value()
+                            if (isMouseEvent(e)) {
+                                onMouseDetected.value()
+                                // Mouse at the content top edge
+                                // slides the tabs down.
+                                if (e.y < 32f * zoomState.density)
+                                    onRevealTabs.value()
+                            }
                             false
                         }
                         setOnGenericMotionListener { _, e ->
@@ -839,6 +939,7 @@ class MainActivity : ComponentActivity() {
                                     MotionEvent.ACTION_DOWN -> {
                                         stopFling()
                                         dragScrolling = false
+                                        edgeReveal = false
                                         lastX = e.x; lastY = e.y
                                         downX = e.x; downY = e.y
                                         downAt = e.eventTime
@@ -849,7 +950,22 @@ class MainActivity : ComponentActivity() {
                                     }
                                     MotionEvent.ACTION_MOVE -> {
                                         velocity?.addMovement(e)
-                                        if (!dragScrolling) {
+                                        if (edgeReveal) {
+                                            // Tabs revealed; swallow
+                                            // the rest of the swipe.
+                                        } else if (!dragScrolling &&
+                                            downY < 56f * zoomState.density &&
+                                            e.y - downY > 64f &&
+                                            kotlin.math.abs(e.x - downX) <
+                                                e.y - downY &&
+                                            (scrollUiState.value?.get(1)
+                                                ?: 0f) <= 1f) {
+                                            edgeReveal = true
+                                            engineTouch(3, e.x, e.y)
+                                            Log.i(TAG, "top-edge swipe, " +
+                                                "reveal tabs")
+                                            onRevealTabs.value()
+                                        } else if (!dragScrolling) {
                                             val dx = e.x - downX
                                             val dy = e.y - downY
                                             if (dx * dx + dy * dy > 24f * 24f) {
@@ -892,18 +1008,23 @@ class MainActivity : ComponentActivity() {
                                                 onScrollInteracting
                                                     .value(false)
                                             }
-                                        } else {
+                                        } else if (!edgeReveal) {
                                             engineTouch(1, e.x, e.y)
                                         }
                                         velocity?.recycle(); velocity = null
                                         dragScrolling = false
+                                        edgeReveal = false
                                     }
                                     MotionEvent.ACTION_CANCEL -> {
-                                        if (!dragScrolling)
+                                        if (edgeReveal) {
+                                            // Already cancelled when
+                                            // the tabs revealed.
+                                        } else if (!dragScrolling)
                                             engineTouch(3, e.x, e.y)
                                         else onScrollInteracting.value(false)
                                         velocity?.recycle(); velocity = null
                                         dragScrolling = false
+                                        edgeReveal = false
                                     }
                                     else -> engineTouch(e.actionMasked, e.x, e.y)
                                 }
@@ -1015,6 +1136,99 @@ class MainActivity : ComponentActivity() {
                     colors = ButtonDefaults.buttonColors(containerColor = PlutoAccent),
                     modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)
                 ) { Text("Zoom (${(zoomUi * 100).roundToInt()}%)") }
+            }
+            // Bottom loading bar: only while fetching /
+            // actively loading, small (3dp bar, 12sp status),
+            // overlaid on the content's bottom edge so it
+            // never takes layout space or shows at rest.
+            if (loading) {
+                Column(Modifier.align(Alignment.BottomCenter)
+                    .fillMaxWidth()
+                    .background(PlutoBg.copy(alpha = 0.85f))) {
+                    LinearProgressIndicator(
+                        color = PlutoAccent, trackColor = PlutoHover,
+                        modifier = Modifier.fillMaxWidth().height(3.dp))
+                    Text(status, color = Color.White, fontSize = 12.sp,
+                        maxLines = 1,
+                        modifier = Modifier.fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 2.dp))
+                }
+            }
+            // Tab strip overlay: slides down from the top
+            // (from under the always-visible address bar)
+            // on a reveal event, slides back up on
+            // auto-hide / swipe up / page scroll. Overlay,
+            // not layout, so no SurfaceView resize.
+            AnimatedVisibility(
+                visible = tabsVisible,
+                enter = slideInVertically(tween(250)) { -it } + fadeIn(tween(250)),
+                exit = slideOutVertically(tween(250)) { -it } + fadeOut(tween(250)),
+                modifier = Modifier.align(Alignment.TopCenter)
+                    .fillMaxWidth()
+            ) {
+                Row(Modifier.fillMaxWidth()
+                    .background(PlutoBg.copy(alpha = 0.97f))
+                    .padding(8.dp)
+                    .pointerInput(Unit) {
+                        awaitPointerEventScope {
+                            while (true) {
+                                val ev = awaitPointerEvent()
+                                if (ev.changes.none {
+                                        it.type == PointerType.Mouse })
+                                    continue
+                                when (ev.type) {
+                                    PointerEventType.Enter ->
+                                        tabsHover = true
+                                    PointerEventType.Exit -> {
+                                        tabsHover = false
+                                        tabsInteractAt =
+                                            System.currentTimeMillis()
+                                    }
+                                    else -> {}
+                                }
+                            }
+                        }
+                    }
+                    .pointerInput(Unit) {
+                        var totalY = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { totalY = 0f },
+                            onVerticalDrag = { change, dy ->
+                                change.consume(); totalY += dy
+                            },
+                            onDragEnd = {
+                                if (totalY < -40f)
+                                    hideTabs("tabs swipe up")
+                            })
+                    }) {
+                    tabs.forEachIndexed { i, title ->
+                        val active = i == activeTab
+                        Surface(
+                            color = if (active) PlutoAccent else PlutoHover,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.padding(end = 6.dp)
+                                .border(if (active) 3.dp else 0.dp, Color.White, RoundedCornerShape(8.dp))
+                                .clickable {
+                                    activeTab = i
+                                    showTabs("tab select")
+                                }
+                        ) {
+                            Text((if (active) "▶ " else "") + title, color = Color.White,
+                                fontSize = 18.sp,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                        }
+                    }
+                    TextButton(onClick = {
+                        tabs = tabs + "New tab"; activeTab = tabs.lastIndex
+                        go(url); showTabs("new tab")
+                    }) {
+                        Text("+", color = PlutoPurple, fontSize = 22.sp)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    TextButton(onClick = { hideTabs("▲ tap") }) {
+                        Text("▲", color = Color.White, fontSize = 20.sp)
+                    }
+                }
             }
             }
         }
