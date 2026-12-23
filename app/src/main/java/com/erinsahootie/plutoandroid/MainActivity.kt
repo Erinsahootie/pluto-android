@@ -10,6 +10,8 @@ import android.view.SurfaceView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -64,6 +66,16 @@ class MainActivity : ComponentActivity() {
         // this state so surfaceCreated never sees a stale value.
         val urlState = rememberUpdatedState(url)
         var tabs by remember { mutableStateOf(listOf("Example")) }
+        var activeTab by remember { mutableIntStateOf(0) }
+        var status by remember { mutableStateOf("Loading https://example.com …") }
+        var loading by remember { mutableStateOf(true) }
+        val activeTabState = rememberUpdatedState(activeTab)
+        fun go(u: String) {
+            loading = true; status = "Loading $u …"
+            val r = PlutoNative.navigate(handle, u)
+            Log.i(TAG, "navigate url=$u result=$r")
+            if (r != 0) { loading = false; status = "Failed to start load (result $r): $u" }
+        }
         // Poll the engine title: nothing else ever called
         // title(), so the tab label could never change.
         DisposableEffect(handle) {
@@ -77,12 +89,14 @@ class MainActivity : ComponentActivity() {
                         if (!t.isNullOrBlank() && t != lastTitle) {
                             lastTitle = t
                             Log.i(TAG, "tab title=$t")
-                            tabs = listOf(t) + tabs.drop(1)
+                            tabs = tabs.toMutableList().also { val ai = activeTabState.value; if (ai in it.indices) it[ai] = t }
+                            loading = false; status = "Loaded: $t"
                         }
                         val u = PlutoNative.currentUrl(handle)
                         if (!u.isNullOrBlank() && u != lastUrl) {
                             lastUrl = u
                             Log.i(TAG, "currentUrl=$u")
+                            if (loading) status = "Fetching $u …"
                         }
                     }
                     handler.postDelayed(this, 500)
@@ -94,16 +108,22 @@ class MainActivity : ComponentActivity() {
         Column(Modifier.fillMaxSize().background(PlutoBg)) {
             // Tab strip placeholder.
             Row(Modifier.fillMaxWidth().padding(8.dp)) {
-                tabs.forEach { title ->
+                tabs.forEachIndexed { i, title ->
+                    val active = i == activeTab
                     Surface(
-                        color = PlutoHover, shape = RoundedCornerShape(8.dp),
+                        color = if (active) PlutoAccent else PlutoHover,
+                        shape = RoundedCornerShape(8.dp),
                         modifier = Modifier.padding(end = 6.dp)
+                            .border(if (active) 3.dp else 0.dp, Color.White, RoundedCornerShape(8.dp))
+                            .clickable { activeTab = i }
                     ) {
-                        Text(title, color = Color.White,
+                        Text((if (active) "▶ " else "") + title, color = Color.White,
                             modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                     }
                 }
-                TextButton(onClick = { tabs = tabs + "New tab" }) {
+                TextButton(onClick = {
+                    tabs = tabs + "New tab"; activeTab = tabs.lastIndex; go(url)
+                }) {
                     Text("+", color = PlutoPurple)
                 }
             }
@@ -113,10 +133,7 @@ class MainActivity : ComponentActivity() {
                     value = url, onValueChange = { url = it },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(onGo = {
-                        val r = PlutoNative.navigate(handle, url)
-                        Log.i(TAG, "keyboard Go url=$url result=$r")
-                    }),
+                    keyboardActions = KeyboardActions(onGo = { go(url) }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = PlutoAccent,
                         unfocusedBorderColor = PlutoHover,
@@ -126,14 +143,17 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.weight(1f)
                 )
                 Button(
-                    onClick = {
-                        val r = PlutoNative.navigate(handle, url)
-                        Log.i(TAG, "Go url=$url result=$r")
-                    },
+                    onClick = { go(url) },
                     colors = ButtonDefaults.buttonColors(containerColor = PlutoAccent),
                     modifier = Modifier.padding(start = 8.dp)
                 ) { Text("Go") }
             }
+            if (loading) LinearProgressIndicator(
+                color = PlutoAccent, trackColor = PlutoHover,
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp))
+            Text(status, color = Color.White,
+                modifier = Modifier.fillMaxWidth().background(PlutoHover)
+                    .padding(horizontal = 12.dp, vertical = 8.dp))
             // Web content: engine frame (RGBA bitmap seam) blitted
             // into the SurfaceView. Vulkan surface is next stage.
             AndroidView(
