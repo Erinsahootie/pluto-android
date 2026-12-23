@@ -15,7 +15,6 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -1165,7 +1164,7 @@ class MainActivity : ComponentActivity() {
             // on a reveal event, slides back up on
             // auto-hide / swipe up / page scroll. Overlay,
             // not layout, so no SurfaceView resize.
-            AnimatedVisibility(
+            androidx.compose.animation.AnimatedVisibility(
                 visible = tabsVisible,
                 enter = slideInVertically(tween(250)) { -it } + fadeIn(tween(250)),
                 exit = slideOutVertically(tween(250)) { -it } + fadeOut(tween(250)),
