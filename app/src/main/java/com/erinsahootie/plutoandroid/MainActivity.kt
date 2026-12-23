@@ -6,6 +6,7 @@ import android.graphics.Paint
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.VelocityTracker
 import android.os.Bundle
 import android.util.Log
 import android.view.Choreographer
@@ -16,6 +17,7 @@ import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -25,6 +27,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -54,7 +58,7 @@ val PlutoPurple = Color(0xFFCF7DFF)
  *  - scale/pan: visual pinch zoom (1x..5x) applied as a
  *    canvas matrix over the last frame; no engine relayout,
  *    redraw reuses the cached bitmap. Double-tap toggles
- *    2.5x / reset, Unzoom button resets.
+ *    2.5x / reset, Zoom button resets.
  */
 class ZoomState {
     @Volatile var scale = 1f
@@ -141,6 +145,10 @@ class MainActivity : ComponentActivity() {
         val activeTabState = rememberUpdatedState(activeTab)
         val zoomState = remember { ZoomState() }
         var zoomUi by remember { mutableFloatStateOf(1f) }
+        // Scrollbar state from core: x, y, maxX, maxY,
+        // viewportW, viewportH (CSS px).
+        var scrollUi by remember { mutableStateOf<FloatArray?>(null) }
+        val scrollUiState = rememberUpdatedState(scrollUi)
         val setZoomUi = rememberUpdatedState<(Float) -> Unit>({ zoomUi = it })
         fun go(u: String) {
             loading = true; status = "Loading $u …"
@@ -164,6 +172,16 @@ class MainActivity : ComponentActivity() {
                             tabs = tabs.toMutableList().also { val ai = activeTabState.value; if (ai in it.indices) it[ai] = t }
                             loading = false; status = "Loaded: $t"
                         }
+                        PlutoNative.scrollState(handle)?.let { bytes ->
+                            if (bytes.size >= 24) {
+                                val buf = java.nio.ByteBuffer.wrap(bytes)
+                                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                                val st = FloatArray(6) { buf.getFloat(it * 4) }
+                                val prev = scrollUi
+                                if (prev == null || !prev.contentEquals(st))
+                                    scrollUi = st
+                            }
+                        }
                         val u = PlutoNative.currentUrl(handle)
                         if (!u.isNullOrBlank() && u != lastUrl) {
                             lastUrl = u
@@ -171,13 +189,14 @@ class MainActivity : ComponentActivity() {
                             if (loading) status = "Fetching $u …"
                         }
                     }
-                    handler.postDelayed(this, 500)
+                    handler.postDelayed(this, 150)
                 }
             }
-            handler.postDelayed(poll, 500)
+            handler.postDelayed(poll, 150)
             onDispose { handler.removeCallbacks(poll) }
         }
-        Column(Modifier.fillMaxSize().background(PlutoBg)) {
+        Column(Modifier.fillMaxSize().background(PlutoBg)
+            .windowInsetsPadding(WindowInsets.systemBars)) {
             // Tab strip placeholder.
             Row(Modifier.fillMaxWidth().padding(8.dp)) {
                 tabs.forEachIndexed { i, title ->
@@ -657,6 +676,33 @@ class MainActivity : ComponentActivity() {
                             })
                         var lastX = 0f; var lastY = 0f
                         var downX = 0f; var downY = 0f; var downAt = 0L
+                        // Finger-drag scrolling (unzoomed): a
+                        // drag past touch slop cancels the page
+                        // pointer and becomes wheel deltas; a
+                        // tap still clicks through. Fling keeps
+                        // scrolling with decaying velocity.
+                        var dragScrolling = false
+                        var velocity: VelocityTracker? = null
+                        var flingVelY = 0f
+                        var flingVelX = 0f
+                        val flingStep = object : Runnable {
+                            override fun run() {
+                                if (!isAttachedToWindow) return
+                                flingVelX *= 0.92f; flingVelY *= 0.92f
+                                if (kotlin.math.abs(flingVelX) < 60f &&
+                                    kotlin.math.abs(flingVelY) < 60f) return
+                                val d = zoomState.density
+                                PlutoNative.wheel(handle,
+                                    width / 2f / d, height / 2f / d,
+                                    -flingVelX * 0.016f / d,
+                                    -flingVelY * 0.016f / d)
+                                postDelayed(this, 16)
+                            }
+                        }
+                        fun stopFling() {
+                            removeCallbacks(flingStep)
+                            flingVelX = 0f; flingVelY = 0f
+                        }
                         fun engineTouch(action: Int, x: Float, y: Float) {
                             // Screen px -> frame px -> CSS px.
                             val ex = (x - zoomState.panX) / zoomState.scale / zoomState.density
@@ -693,19 +739,153 @@ class MainActivity : ComponentActivity() {
                                 }
                                 true
                             } else {
-                                engineTouch(e.actionMasked, e.x, e.y); true
+                                when (e.actionMasked) {
+                                    MotionEvent.ACTION_DOWN -> {
+                                        stopFling()
+                                        dragScrolling = false
+                                        lastX = e.x; lastY = e.y
+                                        downX = e.x; downY = e.y
+                                        downAt = e.eventTime
+                                        velocity?.recycle()
+                                        velocity = VelocityTracker.obtain()
+                                        velocity?.addMovement(e)
+                                        engineTouch(0, e.x, e.y)
+                                    }
+                                    MotionEvent.ACTION_MOVE -> {
+                                        velocity?.addMovement(e)
+                                        if (!dragScrolling) {
+                                            val dx = e.x - downX
+                                            val dy = e.y - downY
+                                            if (dx * dx + dy * dy > 24f * 24f) {
+                                                dragScrolling = true
+                                                // Release the page
+                                                // pointer: this is a
+                                                // scroll, not a drag
+                                                // on page content.
+                                                engineTouch(3, e.x, e.y)
+                                                lastX = e.x; lastY = e.y
+                                            }
+                                        }
+                                        if (dragScrolling) {
+                                            val d = zoomState.density
+                                            PlutoNative.wheel(handle,
+                                                e.x / d, e.y / d,
+                                                -(e.x - lastX) / d,
+                                                -(e.y - lastY) / d)
+                                            lastX = e.x; lastY = e.y
+                                        }
+                                    }
+                                    MotionEvent.ACTION_UP -> {
+                                        if (dragScrolling) {
+                                            velocity?.addMovement(e)
+                                            velocity?.computeCurrentVelocity(1000)
+                                            flingVelX = velocity?.xVelocity ?: 0f
+                                            flingVelY = velocity?.yVelocity ?: 0f
+                                            if (kotlin.math.abs(flingVelX) > 300f ||
+                                                kotlin.math.abs(flingVelY) > 300f) {
+                                                Log.i(TAG, "fling vx=$flingVelX vy=$flingVelY")
+                                                postDelayed(flingStep, 16)
+                                            }
+                                        } else {
+                                            engineTouch(1, e.x, e.y)
+                                        }
+                                        velocity?.recycle(); velocity = null
+                                        dragScrolling = false
+                                    }
+                                    MotionEvent.ACTION_CANCEL -> {
+                                        if (!dragScrolling)
+                                            engineTouch(3, e.x, e.y)
+                                        velocity?.recycle(); velocity = null
+                                        dragScrolling = false
+                                    }
+                                    else -> engineTouch(e.actionMasked, e.x, e.y)
+                                }
+                                true
                             }
                         }
                     }
                 },
                 modifier = Modifier.fillMaxSize()
             )
+            // Vertical scrollbar: visible whenever the page
+            // can scroll. Press/drag on the rail jumps and
+            // drags the thumb (thumb centre follows finger).
+            scrollUi?.let { st ->
+                val maxY = st[3]; val viewH = st[5]
+                if (maxY > 0f && viewH > 0f) {
+                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                        val trackH = maxHeight
+                        val thumbFrac = (viewH / (viewH + maxY)).coerceIn(0.05f, 1f)
+                        val thumbH = (trackH * thumbFrac).coerceAtLeast(48.dp)
+                        val travel = (trackH - thumbH).coerceAtLeast(0.dp)
+                        val frac = (st[1] / maxY).coerceIn(0f, 1f)
+                        Box(Modifier.align(Alignment.CenterEnd)
+                            .fillMaxHeight().width(22.dp)
+                            .pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val down = awaitFirstDown()
+                                        fun applyAt(yPx: Float) {
+                                            val cur = scrollUiState.value
+                                                ?: return
+                                            val mY = cur[3]; val vH = cur[5]
+                                            if (mY <= 0f || vH <= 0f) return
+                                            val thumbPx = (size.height *
+                                                (vH / (vH + mY)))
+                                                .coerceAtLeast(48.dp.toPx())
+                                            val travelPx =
+                                                (size.height - thumbPx)
+                                                    .coerceAtLeast(1f)
+                                            val f = ((yPx - thumbPx / 2f) /
+                                                travelPx).coerceIn(0f, 1f)
+                                            val newY = f * mY
+                                            // Optimistic thumb; core
+                                            // poll confirms/clamps.
+                                            val copy = cur.copyOf()
+                                            copy[1] = newY
+                                            scrollUi = copy
+                                            PlutoNative.setScroll(
+                                                handle, cur[0], newY)
+                                        }
+                                        applyAt(down.position.y)
+                                        down.consume()
+                                        while (true) {
+                                            val event = awaitPointerEvent()
+                                            val change = event.changes
+                                                .firstOrNull() ?: break
+                                            if (!change.pressed) break
+                                            if (change.positionChange().y != 0f)
+                                                applyAt(change.position.y)
+                                            change.consume()
+                                        }
+                                        Log.i(TAG, "scrollbar drag y=" +
+                                            scrollUiState.value?.get(1))
+                                    }
+                                }
+                            }) {
+                            // Rail
+                            Box(Modifier.align(Alignment.CenterEnd)
+                                .fillMaxHeight().width(10.dp)
+                                .background(PlutoHover.copy(alpha = 0.55f),
+                                    RoundedCornerShape(5.dp)))
+                            // Thumb
+                            Box(Modifier.align(Alignment.TopEnd)
+                                .offset(y = travel * frac)
+                                .width(14.dp).height(thumbH)
+                                .background(PlutoAccent,
+                                    RoundedCornerShape(7.dp))
+                                .border(1.dp, Color.White,
+                                    RoundedCornerShape(7.dp)))
+                        }
+                    }
+                }
+            }
             if (zoomUi > 1.01f) {
                 Button(
                     onClick = { zoomState.reset(); zoomUi = 1f },
                     colors = ButtonDefaults.buttonColors(containerColor = PlutoAccent),
                     modifier = Modifier.align(Alignment.TopEnd).padding(12.dp)
-                ) { Text("Unzoom (${(zoomUi * 100).roundToInt()}%)") }
+                ) { Text("Zoom (${(zoomUi * 100).roundToInt()}%)") }
             }
             }
         }

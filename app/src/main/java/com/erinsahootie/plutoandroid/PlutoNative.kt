@@ -9,6 +9,16 @@ object PlutoNative {
     external fun navigate(handle: Long, url: String): Int
     external fun resize(handle: Long, width: Int, height: Int)
     external fun touch(handle: Long, action: Int, x: Float, y: Float)
+    /** Finger-drag scroll: wheel delta (CSS px) at viewport
+     *  coords. Positive dy = finger dragged up, content moves
+     *  up. Nested containers take theirs first in the worker;
+     *  the leftover moves the viewport. */
+    external fun wheel(handle: Long, x: Float, y: Float, dx: Float, dy: Float)
+    /** Scrollbar drag: absolute viewport scroll (CSS px). */
+    external fun setScroll(handle: Long, x: Float, y: Float)
+    /** 24 bytes: 6 little-endian f32 — scroll x, y, max x,
+     *  max y, viewport w, h (CSS px). Null on bad handle. */
+    external fun scrollState(handle: Long): ByteArray?
     external fun key(handle: Long, codepoint: Int)
 
     /**

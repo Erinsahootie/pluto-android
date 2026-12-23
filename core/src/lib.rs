@@ -88,6 +88,20 @@ fn normalize_url(input: &str) -> String {
     }
 }
 
+/// Viewport scroll state in CSS px, mirrored from the engine
+/// thread for the shell's scrollbar: offset, maximum offset
+/// (content - viewport, from the newest display list), and
+/// the viewport size the maximum was derived against.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ScrollState {
+    pub x: f32,
+    pub y: f32,
+    pub max_x: f32,
+    pub max_y: f32,
+    pub viewport_w: f32,
+    pub viewport_h: f32,
+}
+
 pub struct Browser {
     url: String,
     // Read via JNI title() / engine poll; dead in the
@@ -96,6 +110,7 @@ pub struct Browser {
     title: String,
     width: i32,
     height: i32,
+    scroll: ScrollState,
     frame_seq: Arc<AtomicU64>,
     #[cfg(feature = "engine")]
     engine: Option<engine::Engine>,
@@ -218,6 +233,11 @@ impl Browser {
             title: String::new(),
             width,
             height,
+            scroll: ScrollState {
+                viewport_w: width.max(0) as f32,
+                viewport_h: height.max(0) as f32,
+                ..Default::default()
+            },
             #[cfg(feature = "engine")]
             engine: engine::Engine::new(width, height, frame_seq.clone(), data_dir),
             frame_seq,
@@ -261,7 +281,7 @@ impl Browser {
     fn poll(&mut self) {
         #[cfg(feature = "engine")]
         if let Some(e) = &mut self.engine {
-            e.poll(&mut self.url, &mut self.title);
+            e.poll(&mut self.url, &mut self.title, &mut self.scroll);
         }
         #[cfg(not(feature = "engine"))]
         let _ = &self.url;
@@ -412,6 +432,65 @@ pub extern "C" fn pluto_android_touch(handle: i64, action: i32, x: f32, y: f32) 
     });
 }
 
+/// Finger-drag scroll: a wheel delta in CSS px at viewport
+/// coords (x, y). Goes to the worker whole (nested scroll
+/// containers first); the leftover viewport delta returns as
+/// ScrollViewport and moves the host scroll the renderer
+/// applies. Positive dy scrolls content up (finger dragged
+/// up), matching wheel-down.
+#[no_mangle]
+pub extern "C" fn pluto_android_wheel(handle: i64, x: f32, y: f32, dx: f32, dy: f32) {
+    let _ = with_browser(handle, |b| {
+        #[cfg(feature = "engine")]
+        if let Some(e) = &mut b.engine {
+            e.wheel(x, y, dx, dy);
+        }
+        #[cfg(not(feature = "engine"))]
+        let _ = (b, x, y, dx, dy);
+    });
+}
+
+/// Scrollbar drag: set the viewport scroll outright (CSS px,
+/// clamped host-side to the page maximum).
+#[no_mangle]
+pub extern "C" fn pluto_android_set_scroll(handle: i64, x: f32, y: f32) {
+    let _ = with_browser(handle, |b| {
+        #[cfg(feature = "engine")]
+        if let Some(e) = &mut b.engine {
+            e.set_scroll(x, y);
+        }
+        #[cfg(not(feature = "engine"))]
+        let _ = (b, x, y);
+    });
+}
+
+/// Scroll state for the shell's scrollbar: writes 6 f32
+/// (x, y, max_x, max_y, viewport_w, viewport_h, CSS px) to
+/// `out`. Returns 6, or -1 on a bad handle / short buffer.
+/// # Safety
+/// `out` must be writable for `out_len` f32, or null.
+#[no_mangle]
+pub unsafe extern "C" fn pluto_android_scroll_state(
+    handle: i64,
+    out: *mut f32,
+    out_len: i32,
+) -> i32 {
+    if out.is_null() || out_len < 6 {
+        return -1;
+    }
+    match with_browser(handle, |b| {
+        b.poll();
+        b.scroll
+    }) {
+        Some(st) => {
+            let vals = [st.x, st.y, st.max_x, st.max_y, st.viewport_w, st.viewport_h];
+            unsafe { std::ptr::copy_nonoverlapping(vals.as_ptr(), out, 6) };
+            6
+        }
+        None => -1,
+    }
+}
+
 /// Key: Unicode codepoint, or -1 backspace / -2 enter.
 #[no_mangle]
 pub extern "C" fn pluto_android_key(handle: i64, codepoint: i32) {
@@ -477,7 +556,9 @@ mod engine {
     //! Engine thread: HeadlessTab is !Send (its HomeGuard holds
     //! a MutexGuard), so the tab + runtime + GPU live on one
     //! dedicated thread; handles talk to it over channels.
-    use pluto_embed::{EmbedConfig, EmbedEvent, EmbedRenderer, EmbedView, Frame, JsEngineKind};
+    use pluto_embed::{
+        Compositor, EmbedConfig, EmbedEvent, EmbedRenderer, EmbedView, Frame, JsEngineKind,
+    };
     use pluto_engine::headless::HeadlessTab;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{mpsc, Arc, Mutex};
@@ -487,12 +568,17 @@ mod engine {
     pub struct Shared {
         pub url: String,
         pub title: String,
+        pub scroll: crate::ScrollState,
     }
 
     enum Cmd {
         Navigate(String),
         Resize(i32, i32),
         Touch(i32, f32, f32),
+        // Finger-drag wheel: viewport coords + CSS-px delta.
+        Wheel(f32, f32, f32, f32),
+        // Scrollbar drag: absolute CSS-px offset.
+        SetScroll(f32, f32),
         Key(i32),
         // (width, height, full-frame?, reply). Full = raw RGBA
         // for the C seam; otherwise damage-encoded for JNI.
@@ -569,15 +655,27 @@ mod engine {
         pub fn touch(&mut self, action: i32, x: f32, y: f32) {
             let _ = self.tx.send(Cmd::Touch(action, x, y));
         }
+        pub fn wheel(&mut self, x: f32, y: f32, dx: f32, dy: f32) {
+            let _ = self.tx.send(Cmd::Wheel(x, y, dx, dy));
+        }
+        pub fn set_scroll(&mut self, x: f32, y: f32) {
+            let _ = self.tx.send(Cmd::SetScroll(x, y));
+        }
         pub fn key(&mut self, codepoint: i32) {
             let _ = self.tx.send(Cmd::Key(codepoint));
         }
-        pub fn poll(&mut self, url: &mut String, title: &mut String) {
+        pub fn poll(
+            &mut self,
+            url: &mut String,
+            title: &mut String,
+            scroll: &mut crate::ScrollState,
+        ) {
             if let Ok(s) = self.shared.lock() {
                 if !s.url.is_empty() {
                     *url = s.url.clone();
                 }
                 *title = s.title.clone();
+                *scroll = s.scroll;
             }
         }
         pub fn render(&mut self, width: u32, height: u32, full: bool) -> Option<Vec<u8>> {
@@ -651,6 +749,35 @@ mod engine {
             ..Default::default()
         };
         let (mut vw, mut vh) = (config.width, config.height);
+        // Host-owned viewport scroll (the desktop shell's
+        // pattern): the worker takes wheel deltas, nested
+        // containers first, and returns the leftover as
+        // ScrollViewport; this holder clamps it against the
+        // newest list's maximum and the renderer applies it.
+        // Before this, render always passed scroll (0,0), so
+        // no drag could ever move the page.
+        let mut compositor = Compositor::new();
+        let mut last_wheel: Option<std::time::Instant> = None;
+        // Publish scroll state for the shell's scrollbar.
+        macro_rules! publish_scroll {
+            () => {{
+                let (sx, sy) = compositor.scroll();
+                let (mx, my) = compositor.max_scroll();
+                if let Ok(mut s) = shared.lock() {
+                    s.scroll = crate::ScrollState {
+                        x: sx,
+                        y: sy,
+                        // Unbounded until a list lands; the
+                        // shell must not draw a thumb for it.
+                        max_x: if mx.is_finite() { mx } else { 0.0 },
+                        max_y: if my.is_finite() { my } else { 0.0 },
+                        viewport_w: vw,
+                        viewport_h: vh,
+                    };
+                }
+            }};
+        }
+        publish_scroll!();
         crate::plog!("spawning HeadlessTab {width}x{height}");
         let mut tab = rt.block_on(async { HeadlessTab::spawn_with_config(config) });
         crate::plog!("HeadlessTab spawned");
@@ -669,6 +796,14 @@ mod engine {
                     match tokio::time::timeout(Duration::from_millis(1), tab.next_embed_event()).await {
                         Ok(Some(event)) => match event {
                             EmbedEvent::FrameReady(f) => {
+                                // New list = new scroll maximum;
+                                // submit re-clamps the offset.
+                                compositor.submit(
+                                    f.epoch,
+                                    f.display.clone(),
+                                    f.resources.clone(),
+                                );
+                                publish_scroll!();
                                 let seq = frame_seq.fetch_add(1, Ordering::Release) + 1;
                                 if seq <= 3 {
                                     crate::plog!("frame ready seq={seq} epoch={}", f.epoch);
@@ -693,6 +828,17 @@ mod engine {
                             EmbedEvent::Crashed { reason } => {
                                 crate::plog!("renderer crashed: {reason}");
                             }
+                            EmbedEvent::ScrollViewport { dx, dy } => {
+                                let before = compositor.scroll();
+                                compositor.scroll_by(dx, dy);
+                                if compositor.scroll() != before {
+                                    publish_scroll!();
+                                    // Same list, new offset: bump
+                                    // the seq so the shell fetches
+                                    // a re-render at the new scroll.
+                                    frame_seq.fetch_add(1, Ordering::Release);
+                                }
+                            }
                             _ => {}
                         },
                         Ok(None) => {
@@ -713,6 +859,8 @@ mod engine {
             match cmd {
                 Ok(Cmd::Navigate(url)) => {
                     crate::plog!("engine navigate {url}");
+                    compositor.reset_scroll();
+                    publish_scroll!();
                     EmbedView::navigate(&mut tab, &url);
                 }
                 Ok(Cmd::Resize(mut w, mut h)) => {
@@ -737,6 +885,7 @@ mod engine {
                     } else {
                         vw = nw;
                         vh = nh;
+                        publish_scroll!();
                         let t = std::time::Instant::now();
                         EmbedView::resize(&mut tab, vw, vh);
                         crate::plog!(
@@ -756,14 +905,68 @@ mod engine {
                         2 => PointerKind::Move,
                         _ => continue,
                     };
+                    // Viewport -> page coords: the worker
+                    // hit-tests against its layout tree, so
+                    // add the host scroll offset (desktop
+                    // page_coords does the same).
+                    let (sx, sy) = compositor.scroll();
                     EmbedView::input(&mut tab, InputEvent::Pointer {
-                        kind, x, y,
+                        kind, x: x + sx, y: y + sy,
                         button: if kind == PointerKind::Move { None } else { Some(0) },
                         buttons: if kind == PointerKind::Up { 0 } else { 1 },
                         modifiers: Modifiers { shift: false, ctrl: false, alt: false, meta: false },
                         timestamp_ms: 0,
                         pointer_id: 1,
                     });
+                }
+                Ok(Cmd::Wheel(x, y, dx, dy)) => {
+                    use pluto_embed::{DeltaMode, InputEvent, Modifiers, WheelPhase};
+                    // Gesture phase from idle gap, like the
+                    // desktop shell: >200ms begins a gesture.
+                    let now = std::time::Instant::now();
+                    let phase = match last_wheel {
+                        Some(last)
+                            if now.duration_since(last)
+                                < std::time::Duration::from_millis(200) =>
+                        {
+                            WheelPhase::Changed
+                        }
+                        _ => WheelPhase::Began,
+                    };
+                    last_wheel = Some(now);
+                    let (sx, sy) = compositor.scroll();
+                    EmbedView::input(&mut tab, InputEvent::Wheel {
+                        x: x + sx,
+                        y: y + sy,
+                        dx,
+                        dy,
+                        delta_mode: DeltaMode::Pixel,
+                        phase,
+                        modifiers: Modifiers {
+                            shift: false,
+                            ctrl: false,
+                            alt: false,
+                            meta: false,
+                        },
+                        timestamp_ms: 0,
+                    });
+                }
+                Ok(Cmd::SetScroll(x, y)) => {
+                    // Scrollbar drag: host offset moves now,
+                    // worker mirror follows so fixed/sticky
+                    // layout and window.scrollY agree.
+                    let before = compositor.scroll();
+                    compositor.set_scroll(x, y);
+                    let (sx, sy) = compositor.scroll();
+                    if (sx, sy) != before {
+                        EmbedView::set_scroll(&mut tab, sx, sy);
+                        publish_scroll!();
+                        frame_seq.fetch_add(1, Ordering::Release);
+                        crate::plog!(
+                            "scrollbar set_scroll {sx:.0},{sy:.0} max {:?}",
+                            compositor.max_scroll()
+                        );
+                    }
                 }
                 Ok(Cmd::Key(codepoint)) => {
                     use pluto_embed::{InputEvent, Modifiers};
@@ -788,8 +991,9 @@ mod engine {
                     }
                 }
                 Ok(Cmd::Render(w, h, full, reply)) => {
+                    let scroll = compositor.scroll();
                     let out = frame.clone().and_then(|f| {
-                        render_frame(&rt, &mut gpu, &f, (vw, vh), w, h)
+                        render_frame(&rt, &mut gpu, &f, (vw, vh), scroll, w, h)
                     });
                     let out = out.map(|rgba| {
                         let encoded = if full {
@@ -828,6 +1032,7 @@ mod engine {
         gpu: &mut Option<Gpu>,
         frame: &Frame,
         viewport: (f32, f32),
+        scroll: (f32, f32),
         width: u32,
         height: u32,
     ) -> Option<Vec<u8>> {
@@ -910,7 +1115,7 @@ mod engine {
         });
         gpu.renderer.render(
             &gpu.device, &gpu.queue, &mut encoder, &target, frame,
-            viewport, (0.0, 0.0), (0, 0, width, height),
+            viewport, scroll, (0, 0, width, height),
             width as f32 / viewport.0.max(1.0),
         );
         encoder.copy_texture_to_buffer(
@@ -1021,6 +1226,42 @@ mod jni_bridge {
         pluto_android_touch(handle, action, x, y)
     }
     #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_wheel(
+        _env: JNIEnv, _class: JClass, handle: jlong,
+        x: f32, y: f32, dx: f32, dy: f32,
+    ) {
+        pluto_android_wheel(handle, x, y, dx, dy)
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_setScroll(
+        _env: JNIEnv, _class: JClass, handle: jlong, x: f32, y: f32,
+    ) {
+        pluto_android_set_scroll(handle, x, y)
+    }
+    /// 24 bytes: 6 little-endian f32 (x, y, max_x, max_y,
+    /// viewport_w, viewport_h) — same byte-seam as the damage
+    /// header, no float-array JNI needed. Null on bad handle.
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_scrollState(
+        env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jbyteArray {
+        let mut vals = [0f32; 6];
+        let n = unsafe {
+            pluto_android_scroll_state(handle, vals.as_mut_ptr(), 6)
+        };
+        if n != 6 {
+            return std::ptr::null_mut();
+        }
+        let mut bytes = Vec::with_capacity(24);
+        for v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        match env.byte_array_from_slice(&bytes) {
+            Ok(arr) => arr.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+    #[no_mangle]
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_key(
         _env: JNIEnv, _class: JClass, handle: jlong, codepoint: jint,
     ) {
@@ -1114,6 +1355,13 @@ mod tests {
             assert_eq!(unsafe { pluto_android_render(h, std::ptr::null_mut()) }, -1);
             pluto_android_resize(h, 100, 100);
             pluto_android_touch(h, 0, 1.0, 2.0);
+            pluto_android_wheel(h, 1.0, 2.0, 0.0, 10.0);
+            pluto_android_set_scroll(h, 0.0, 10.0);
+            let mut st = [0f32; 6];
+            assert_eq!(
+                unsafe { pluto_android_scroll_state(h, st.as_mut_ptr(), 6) },
+                -1
+            );
             pluto_android_key(h, 65);
             pluto_android_destroy(h); // must not panic / alias
             let mut out = [0u8; 16];
