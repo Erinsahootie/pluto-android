@@ -21,6 +21,73 @@ use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Log to Android logcat (tag `pluto`); `eprintln!` goes
+/// nowhere visible on Android, which is why the 2026-12-22
+/// on-device navigation failure was completely silent in
+/// logcat. Off Android this is plain stderr (host tests).
+#[cfg(target_os = "android")]
+fn plog_impl(msg: &str) {
+    use std::ffi::CString;
+    #[link(name = "log")]
+    extern "C" {
+        fn __android_log_write(prio: i32, tag: *const c_char, text: *const c_char) -> i32;
+    }
+    if let (Ok(tag), Ok(text)) = (CString::new("pluto"), CString::new(msg)) {
+        // ANDROID_LOG_INFO = 4.
+        unsafe { __android_log_write(4, tag.as_ptr(), text.as_ptr()) };
+    }
+}
+#[cfg(not(target_os = "android"))]
+fn plog_impl(msg: &str) {
+    eprintln!("pluto: {msg}");
+}
+
+macro_rules! plog {
+    ($($arg:tt)*) => { crate::plog_impl(&format!($($arg)*)) };
+}
+#[allow(unused_imports)] // used as crate::plog! in submodules
+pub(crate) use plog;
+
+/// Route Rust panics to logcat too: an engine-thread panic
+/// (e.g. HeadlessTab's temp-HOME `expect` on a device whose
+/// temp dir is not app-writable) otherwise kills navigation
+/// with zero evidence. Installed once, chains the old hook.
+fn install_panic_log_hook() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            plog!("PANIC: {info}");
+            prev(info);
+        }));
+    });
+}
+
+/// What the shell typed -> what the engine loads. A bare
+/// host (`google.com`) has no scheme and CommitNavigation
+/// cannot load it; browsers prepend https://. Explicit
+/// schemes (https:, about:, data:, file:, …) pass through.
+fn normalize_url(input: &str) -> String {
+    let url = input.trim();
+    if url.is_empty() {
+        return "about:blank".into();
+    }
+    let has_scheme = url.split(':').next().is_some_and(|s| {
+        s.len() > 1
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+            && url[s.len()..].starts_with(':')
+            // `example.com:8080` is host:port, not a scheme.
+            && !s.contains('.')
+    });
+    if has_scheme {
+        url.to_string()
+    } else {
+        format!("https://{url}")
+    }
+}
+
 pub struct Browser {
     url: String,
     // Read via JNI title() / engine poll; dead in the
@@ -74,25 +141,41 @@ fn with_browser<R>(handle: i64, f: impl FnOnce(&mut Browser) -> R) -> Option<R> 
 }
 
 impl Browser {
-    fn new(width: i32, height: i32, frame_seq: Arc<AtomicU64>) -> Self {
+    fn new(width: i32, height: i32, frame_seq: Arc<AtomicU64>, data_dir: &str) -> Self {
+        #[cfg(not(feature = "engine"))]
+        let _ = data_dir;
         Self {
             url: "about:blank".into(),
             title: String::new(),
             width,
             height,
             #[cfg(feature = "engine")]
-            engine: engine::Engine::new(width, height, frame_seq.clone()),
+            engine: engine::Engine::new(width, height, frame_seq.clone(), data_dir),
             frame_seq,
         }
     }
     fn frame_seq(&self) -> u64 {
         self.frame_seq.load(Ordering::Acquire)
     }
-    fn navigate(&mut self, url: &str) {
-        self.url = url.to_string();
+    /// False when there is no live engine to take the
+    /// navigation — the shell must see that, not a fake 0.
+    fn navigate(&mut self, url: &str) -> bool {
+        let url = normalize_url(url);
+        plog!("navigate handle-url={url}");
+        self.url = url.clone();
         #[cfg(feature = "engine")]
-        if let Some(e) = &mut self.engine {
-            e.navigate(url);
+        {
+            match &mut self.engine {
+                Some(e) => e.navigate(&url),
+                None => {
+                    plog!("navigate failed: no engine");
+                    false
+                }
+            }
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            true
         }
     }
     fn resize(&mut self, width: i32, height: i32) {
@@ -132,12 +215,28 @@ impl Browser {
 /// # Safety: called from JNI only.
 #[no_mangle]
 pub extern "C" fn pluto_android_create(width: i32, height: i32) -> i64 {
+    create_with_data_dir(width, height, "")
+}
+
+/// `data_dir` is the app's private files dir (Kotlin
+/// `filesDir`): the engine needs an app-writable HOME/TMPDIR
+/// on Android — there is no global /tmp an app may write,
+/// and HeadlessTab's temp-HOME creation panics without one,
+/// killing the engine thread before any navigation.
+fn create_with_data_dir(width: i32, height: i32, data_dir: &str) -> i64 {
+    install_panic_log_hook();
+    plog!("create {width}x{height} data_dir={data_dir:?}");
     let mut all = match BROWSERS.lock() {
         Ok(g) => g,
         Err(_) => return -1,
     };
     let counter = Arc::new(AtomicU64::new(0));
-    let browser = Box::new(Browser::new(width, height, counter.clone()));
+    let browser = Box::new(Browser::new(width, height, counter.clone(), data_dir));
+    #[cfg(feature = "engine")]
+    if browser.engine.is_none() {
+        plog!("create failed: engine did not start");
+        return -1;
+    }
     let idx = if let Some(i) = all.iter().position(|s| s.is_none()) {
         all[i] = Some(browser);
         i
@@ -208,7 +307,10 @@ pub unsafe extern "C" fn pluto_android_navigate(handle: i64, url: *const c_char)
         return -1;
     }
     let url = unsafe { CStr::from_ptr(url) }.to_string_lossy().into_owned();
-    with_browser(handle, |b| b.navigate(&url)).map(|_| 0).unwrap_or(-1)
+    match with_browser(handle, |b| b.navigate(&url)) {
+        Some(true) => 0,
+        _ => -1,
+    }
 }
 
 #[no_mangle]
@@ -328,18 +430,50 @@ mod engine {
     }
 
     impl Engine {
-        pub fn new(width: i32, height: i32, frame_seq: Arc<AtomicU64>) -> Option<Self> {
+        pub fn new(
+            width: i32,
+            height: i32,
+            frame_seq: Arc<AtomicU64>,
+            data_dir: &str,
+        ) -> Option<Self> {
             let (tx, rx) = mpsc::channel::<Cmd>();
             let shared = Arc::new(Mutex::new(Shared {
                 url: "about:blank".into(),
                 ..Default::default()
             }));
             let shared2 = shared.clone();
-            let join = std::thread::spawn(move || run(rx, shared2, frame_seq, width, height));
-            Some(Self { tx, shared, join: Some(join) })
+            let data_dir = data_dir.to_string();
+            let join = std::thread::Builder::new()
+                .name("pluto-engine".into())
+                .stack_size(32 * 1024 * 1024)
+                .spawn(move || {
+                    // A panic here must be visible in logcat,
+                    // not a silently dead navigation path.
+                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        run(rx, shared2, frame_seq, width, height, &data_dir)
+                    }));
+                    if r.is_err() {
+                        crate::plog!("engine thread panicked; navigation is dead");
+                    } else {
+                        crate::plog!("engine thread exited");
+                    }
+                });
+            match join {
+                Ok(join) => Some(Self { tx, shared, join: Some(join) }),
+                Err(e) => {
+                    crate::plog!("engine thread spawn failed: {e}");
+                    None
+                }
+            }
         }
-        pub fn navigate(&mut self, url: &str) {
-            let _ = self.tx.send(Cmd::Navigate(url.to_string()));
+        pub fn navigate(&mut self, url: &str) -> bool {
+            match self.tx.send(Cmd::Navigate(url.to_string())) {
+                Ok(()) => true,
+                Err(_) => {
+                    crate::plog!("navigate failed: engine thread gone");
+                    false
+                }
+            }
         }
         pub fn resize(&mut self, width: i32, height: i32) {
             let _ = self.tx.send(Cmd::Resize(width, height));
@@ -361,13 +495,13 @@ mod engine {
         pub fn render_rgba(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
             let (tx, rx) = mpsc::channel();
             if self.tx.send(Cmd::Render(width, height, tx)).is_err() {
-                eprintln!("pluto-android: render request failed, engine thread gone");
+                crate::plog!("render request failed, engine thread gone");
                 return None;
             }
             match rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(out) => out,
                 Err(e) => {
-                    eprintln!("pluto-android: render reply failed: {e}");
+                    crate::plog!("render reply failed: {e}");
                     None
                 }
             }
@@ -389,9 +523,32 @@ mod engine {
         frame_seq: Arc<AtomicU64>,
         width: i32,
         height: i32,
+        data_dir: &str,
     ) {
+        // Android has no app-writable global /tmp and no HOME:
+        // point both at the app's private files dir BEFORE
+        // HeadlessTab creates its temp HOME under temp_dir()
+        // (that `expect` panicking is a silent dead engine).
+        if !data_dir.is_empty() {
+            let tmp = std::path::Path::new(data_dir).join("tmp");
+            let home = std::path::Path::new(data_dir).join("home");
+            for dir in [&tmp, &home] {
+                if let Err(e) = std::fs::create_dir_all(dir) {
+                    crate::plog!("create {} failed: {e}", dir.display());
+                }
+            }
+            // SAFETY: set once at engine start, before the tab
+            // (the only HOME/TMPDIR reader) spawns.
+            unsafe {
+                std::env::set_var("TMPDIR", &tmp);
+                std::env::set_var("HOME", &home);
+            }
+            crate::plog!("TMPDIR={} HOME={}", tmp.display(), home.display());
+        } else {
+            crate::plog!("no data_dir: HOME/TMPDIR left as-is (host build?)");
+        }
         let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() else {
-            eprintln!("pluto-android: tokio runtime build failed, engine not started");
+            crate::plog!("tokio runtime build failed, engine not started");
             return;
         };
         let config = EmbedConfig {
@@ -406,9 +563,12 @@ mod engine {
             ..Default::default()
         };
         let (mut vw, mut vh) = (config.width, config.height);
+        crate::plog!("spawning HeadlessTab {width}x{height}");
         let mut tab = rt.block_on(async { HeadlessTab::spawn_with_config(config) });
+        crate::plog!("HeadlessTab spawned");
         let mut frame: Option<Frame> = None;
         let mut gpu: Option<Gpu> = None;
+        let mut dead_logged = false;
         loop {
             // Drain engine events.
             rt.block_on(async {
@@ -416,27 +576,48 @@ mod engine {
                     match tokio::time::timeout(Duration::from_millis(1), tab.next_embed_event()).await {
                         Ok(Some(event)) => match event {
                             EmbedEvent::FrameReady(f) => {
+                                let seq = frame_seq.fetch_add(1, Ordering::Release) + 1;
+                                if seq <= 3 {
+                                    crate::plog!("frame ready seq={seq} epoch={}", f.epoch);
+                                }
                                 frame = Some(f);
-                                frame_seq.fetch_add(1, Ordering::Release);
                             }
-                            EmbedEvent::NavigationCommitted { url, .. } => {
+                            EmbedEvent::NavigationCommitted { url, status, .. } => {
+                                crate::plog!("committed {url} ({status})");
                                 if let Ok(mut s) = shared.lock() {
                                     s.url = url;
                                 }
                             }
                             EmbedEvent::TitleChanged { title } => {
+                                crate::plog!("title {title:?}");
                                 if let Ok(mut s) = shared.lock() {
                                     s.title = title;
                                 }
                             }
+                            EmbedEvent::LoadFailed { url, reason } => {
+                                crate::plog!("load failed {url}: {reason}");
+                            }
+                            EmbedEvent::Crashed { reason } => {
+                                crate::plog!("renderer crashed: {reason}");
+                            }
                             _ => {}
                         },
-                        _ => break,
+                        Ok(None) => {
+                            if !dead_logged {
+                                dead_logged = true;
+                                crate::plog!("engine event channel closed: tab is dead");
+                            }
+                            break;
+                        }
+                        Err(_) => break,
                     }
                 }
             });
             match rx.recv_timeout(Duration::from_millis(10)) {
-                Ok(Cmd::Navigate(url)) => EmbedView::navigate(&mut tab, &url),
+                Ok(Cmd::Navigate(url)) => {
+                    crate::plog!("engine navigate {url}");
+                    EmbedView::navigate(&mut tab, &url);
+                }
                 Ok(Cmd::Resize(w, h)) => {
                     vw = w.max(1) as f32;
                     vh = h.max(1) as f32;
@@ -520,7 +701,7 @@ mod engine {
             let adapter = match adapter {
                 Ok(a) => a,
                 Err(e) => {
-                    eprintln!("pluto-android: wgpu adapter request failed: {e}");
+                    crate::plog!("wgpu adapter request failed: {e}");
                     return None;
                 }
             };
@@ -537,7 +718,7 @@ mod engine {
             let (device, queue) = match device_queue {
                 Ok(dq) => dq,
                 Err(e) => {
-                    eprintln!("pluto-android: wgpu device request failed: {e}");
+                    crate::plog!("wgpu device request failed: {e}");
                     return None;
                 }
             };
@@ -594,17 +775,17 @@ mod engine {
             let _ = tx.send(r);
         });
         if let Err(e) = gpu.device.poll(wgpu::PollType::wait_indefinitely()) {
-            eprintln!("pluto-android: wgpu device poll failed: {e:?}");
+            crate::plog!("wgpu device poll failed: {e:?}");
             return None;
         }
         match rx.recv() {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
-                eprintln!("pluto-android: readback buffer map failed: {e:?}");
+                crate::plog!("readback buffer map failed: {e:?}");
                 return None;
             }
             Err(e) => {
-                eprintln!("pluto-android: readback map reply lost: {e}");
+                crate::plog!("readback map reply lost: {e}");
                 return None;
             }
         }
@@ -632,9 +813,16 @@ mod jni_bridge {
 
     #[no_mangle]
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_create(
-        _env: JNIEnv, _class: JClass, width: jint, height: jint,
+        mut env: JNIEnv, _class: JClass, width: jint, height: jint, data_dir: JString,
     ) -> jlong {
-        pluto_android_create(width, height)
+        let data_dir: String = match env.get_string(&data_dir) {
+            Ok(s) => s.into(),
+            Err(e) => {
+                crate::plog!("create: bad data_dir string: {e}");
+                String::new()
+            }
+        };
+        create_with_data_dir(width, height, &data_dir)
     }
     #[no_mangle]
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_destroy(
@@ -646,9 +834,18 @@ mod jni_bridge {
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_navigate(
         mut env: JNIEnv, _class: JClass, handle: jlong, url: JString,
     ) -> jint {
-        let Ok(url) = env.get_string(&url) else { return -1 };
+        let Ok(url) = env.get_string(&url) else {
+            crate::plog!("navigate: bad url string");
+            return -1;
+        };
         let url: String = url.into();
-        with_browser(handle, |b| b.navigate(&url)).map(|_| 0).unwrap_or(-1)
+        match with_browser(handle, |b| b.navigate(&url)) {
+            Some(true) => 0,
+            _ => {
+                crate::plog!("navigate failed handle={handle} url={url}");
+                -1
+            }
+        }
     }
     #[no_mangle]
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_resize(
@@ -673,24 +870,24 @@ mod jni_bridge {
         env: JNIEnv, _class: JClass, handle: jlong, width: jint, height: jint,
     ) -> jbyteArray {
         if !valid_render_size(width, height) {
-            eprintln!("pluto-android: renderBitmap bad size {width}x{height}");
+            crate::plog!("renderBitmap bad size {width}x{height}");
             return std::ptr::null_mut();
         }
         match with_browser(handle, |b| b.render_rgba(width as u32, height as u32)) {
             Some(Some(bytes)) => match env.byte_array_from_slice(&bytes) {
                 Ok(arr) => arr.into_raw(),
                 Err(e) => {
-                    eprintln!("pluto-android: renderBitmap byte array alloc failed: {e}");
+                    crate::plog!("renderBitmap byte array alloc failed: {e}");
                     std::ptr::null_mut()
                 }
             },
             Some(None) => {
-                eprintln!("pluto-android: renderBitmap no frame rendered (seq {})",
+                crate::plog!("renderBitmap no frame rendered (seq {})",
                     pluto_android_frame_seq(handle));
                 std::ptr::null_mut()
             }
             None => {
-                eprintln!("pluto-android: renderBitmap bad handle {handle}");
+                crate::plog!("renderBitmap bad handle {handle}");
                 std::ptr::null_mut()
             }
         }
@@ -726,6 +923,17 @@ mod jni_bridge {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normalize_url_adds_scheme_to_bare_hosts() {
+        assert_eq!(normalize_url("google.com"), "https://google.com");
+        assert_eq!(normalize_url(" example.com/path "), "https://example.com/path");
+        assert_eq!(normalize_url("example.com:8080/x"), "https://example.com:8080/x");
+        assert_eq!(normalize_url("https://example.com"), "https://example.com");
+        assert_eq!(normalize_url("http://127.0.0.1:9/"), "http://127.0.0.1:9/");
+        assert_eq!(normalize_url("about:blank"), "about:blank");
+        assert_eq!(normalize_url(""), "about:blank");
+    }
+
     #[test]
     fn lifecycle() {
         let h = pluto_android_create(800, 600);
@@ -858,7 +1066,7 @@ mod tests {
             None => {
                 assert!(std::env::var_os("PLUTO_REQUIRE_GPU").is_none(),
                     "PLUTO_REQUIRE_GPU set but no frame rendered");
-                eprintln!("no wgpu adapter: pixel proof skipped");
+                crate::plog!("no wgpu adapter: pixel proof skipped");
             }
         }
         pluto_android_destroy(h);

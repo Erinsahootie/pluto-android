@@ -34,7 +34,7 @@ val PlutoPurple = Color(0xFFCF7DFF)
 
 class MainActivity : ComponentActivity() {
     companion object {
-        private const val TAG = "PlutoAndroid"
+        private const val TAG = "pluto"
         // Failed render (e.g. GPU not up yet) retries the same
         // frame at most this often instead of every vsync.
         private const val RETRY_MS = 1000L
@@ -43,7 +43,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        handle = PlutoNative.create(1080, 2400)
+        handle = PlutoNative.create(1080, 2400, filesDir.absolutePath)
+        Log.i(TAG, "create handle=$handle dataDir=${filesDir.absolutePath}")
         if (handle < 0) Log.e(TAG, "PlutoNative.create failed")
         setContent { PlutoChrome() }
     }
@@ -63,6 +64,33 @@ class MainActivity : ComponentActivity() {
         // this state so surfaceCreated never sees a stale value.
         val urlState = rememberUpdatedState(url)
         var tabs by remember { mutableStateOf(listOf("Example")) }
+        // Poll the engine title: nothing else ever called
+        // title(), so the tab label could never change.
+        DisposableEffect(handle) {
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            var lastTitle: String? = null
+            var lastUrl: String? = null
+            val poll = object : Runnable {
+                override fun run() {
+                    if (handle >= 0) {
+                        val t = PlutoNative.title(handle)
+                        if (!t.isNullOrBlank() && t != lastTitle) {
+                            lastTitle = t
+                            Log.i(TAG, "tab title=$t")
+                            tabs = listOf(t) + tabs.drop(1)
+                        }
+                        val u = PlutoNative.currentUrl(handle)
+                        if (!u.isNullOrBlank() && u != lastUrl) {
+                            lastUrl = u
+                            Log.i(TAG, "currentUrl=$u")
+                        }
+                    }
+                    handler.postDelayed(this, 500)
+                }
+            }
+            handler.postDelayed(poll, 500)
+            onDispose { handler.removeCallbacks(poll) }
+        }
         Column(Modifier.fillMaxSize().background(PlutoBg)) {
             // Tab strip placeholder.
             Row(Modifier.fillMaxWidth().padding(8.dp)) {
@@ -86,7 +114,8 @@ class MainActivity : ComponentActivity() {
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                     keyboardActions = KeyboardActions(onGo = {
-                        PlutoNative.navigate(handle, url)
+                        val r = PlutoNative.navigate(handle, url)
+                        Log.i(TAG, "keyboard Go url=$url result=$r")
                     }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = PlutoAccent,
@@ -97,7 +126,10 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.weight(1f)
                 )
                 Button(
-                    onClick = { PlutoNative.navigate(handle, url) },
+                    onClick = {
+                        val r = PlutoNative.navigate(handle, url)
+                        Log.i(TAG, "Go url=$url result=$r")
+                    },
                     colors = ButtonDefaults.buttonColors(containerColor = PlutoAccent),
                     modifier = Modifier.padding(start = 8.dp)
                 ) { Text("Go") }
@@ -126,6 +158,8 @@ class MainActivity : ComponentActivity() {
                             @Volatile var failedW = 0
                             @Volatile var failedH = 0
                             @Volatile var badHandleLogged = false
+                            @Volatile var waitingFrameLogged = false
+                            @Volatile var firstRenderLogged = false
                             @Volatile var navigatedOnce = false
                             // Bumped on surfaceDestroyed so a render
                             // still in flight for the old surface
@@ -177,7 +211,13 @@ class MainActivity : ComponentActivity() {
                                 }
                                 val retryDue = seq == failedSeq &&
                                     System.currentTimeMillis() - failedAtMs >= RETRY_MS
-                                if (seq == 0L) return // no frame yet; sizeDirty stays set
+                                if (seq == 0L) {
+                                    if (!waitingFrameLogged) {
+                                        waitingFrameLogged = true
+                                        Log.i(TAG, "waiting for first frame (seq=0)")
+                                    }
+                                    return // no frame yet; sizeDirty stays set
+                                }
                                 if (!sizeDirty && seq == renderedSeq) return
                                 // Backoff applies even while sizeDirty:
                                 // a failed render never clears it, so
@@ -249,12 +289,17 @@ class MainActivity : ComponentActivity() {
                                     surfaceHolder.unlockCanvasAndPost(canvas)
                                 }
                                 if (gen != surfaceGen) return
+                                if (!firstRenderLogged) {
+                                    firstRenderLogged = true
+                                    Log.i(TAG, "first frame drawn seq=$seq ${w}x$ht")
+                                }
                                 renderedSeq = seq
                                 if (surfaceW == w && surfaceH == ht) sizeDirty = false
                                 failedSeq = -1L
                             }
 
                             override fun surfaceCreated(h: SurfaceHolder) {
+                                Log.i(TAG, "surfaceCreated handle=$handle url=${urlState.value}")
                                 renderThread = Executors.newSingleThreadExecutor()
                                 running = true
                                 sizeDirty = true
@@ -264,13 +309,15 @@ class MainActivity : ComponentActivity() {
                                 // not reload the page and lose state.
                                 // A failed navigate (bad handle) stays
                                 // un-navigated and retries next create.
-                                if (!navigatedOnce &&
-                                    PlutoNative.navigate(handle, urlState.value) == 0) {
-                                    navigatedOnce = true
+                                if (!navigatedOnce) {
+                                    val r = PlutoNative.navigate(handle, urlState.value)
+                                    Log.i(TAG, "initial navigate result=$r")
+                                    if (r == 0) navigatedOnce = true
                                 }
                                 Choreographer.getInstance().postFrameCallback(vsync)
                             }
                             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
+                                Log.i(TAG, "surfaceChanged ${w}x$ht")
                                 surfaceW = w; surfaceH = ht
                                 sizeDirty = true
                                 PlutoNative.resize(handle, w, ht)

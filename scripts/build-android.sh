@@ -53,6 +53,29 @@ cp core/target/aarch64-linux-android/release/libpluto_android_core.so \
    app/src/main/jniLibs/arm64-v8a/
 ls -lh app/src/main/jniLibs/arm64-v8a/libpluto_android_core.so
 sha256sum app/src/main/jniLibs/arm64-v8a/libpluto_android_core.so
+# The core cdylib links the shared C++ STL (DT_NEEDED
+# libc++_shared.so); without it in the APK the app dies at
+# startup with UnsatisfiedLinkError (seen on-box 2026-12-22).
+# jniLibs/ is gitignored, so package it here every build
+# instead of relying on a manual copy. NDK layout varies:
+# $ANDROID_NDK_HOME may be the NDK root itself or the SDK
+# root may carry ndk/<version>/ underneath it.
+STL=""
+for cand in \
+  "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" \
+  "$ANDROID_HOME"/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so; do
+  if [ -f "$cand" ]; then STL="$cand"; break; fi
+done
+[ -n "$STL" ] || fail \
+  "libc++_shared.so (aarch64) not found under ANDROID_NDK_HOME=$ANDROID_NDK_HOME or ANDROID_HOME=$ANDROID_HOME/ndk/*"
+cp "$STL" app/src/main/jniLibs/arm64-v8a/libc++_shared.so
+# AGP may not strip jniLibs it did not build ("Unable to
+# strip ... packaging them as they are"); strip our copy.
+if [ -x "$NDK_BIN/llvm-strip" ]; then
+  "$NDK_BIN/llvm-strip" --strip-unneeded \
+    app/src/main/jniLibs/arm64-v8a/libc++_shared.so
+fi
+ls -lh app/src/main/jniLibs/arm64-v8a/libc++_shared.so
 
 if [ "${1:-}" = "--apk" ]; then
   [ -x "$JAVA_HOME/bin/java" ] || fail \
@@ -77,9 +100,11 @@ if [ "${1:-}" = "--apk" ]; then
   ls -lh "$APK"
   sha256sum "$APK"
   if command -v unzip >/dev/null; then
-    unzip -l "$APK" | grep -q "lib/arm64-v8a/libpluto_android_core.so" \
-      || fail "APK does not contain lib/arm64-v8a/libpluto_android_core.so"
-    echo "APK contains arm64 libpluto_android_core.so"
+    for lib in libpluto_android_core.so libc++_shared.so; do
+      unzip -l "$APK" | grep -q "lib/arm64-v8a/$lib" \
+        || fail "APK does not contain lib/arm64-v8a/$lib"
+    done
+    echo "APK contains arm64 libpluto_android_core.so + libc++_shared.so"
   else
     echo "NOTE: unzip not found; skipped APK native-lib check"
   fi

@@ -3,7 +3,8 @@ package com.erinsahootie.plutoandroid
 /** JNI bridge to pluto-android-core (core/src/lib.rs). */
 object PlutoNative {
     init { System.loadLibrary("pluto_android_core") }
-    external fun create(width: Int, height: Int): Long
+    /** dataDir = app private filesDir; engine HOME/TMPDIR live there. */
+    external fun create(width: Int, height: Int, dataDir: String): Long
     external fun destroy(handle: Long)
     external fun navigate(handle: Long, url: String): Int
     external fun resize(handle: Long, width: Int, height: Int)
