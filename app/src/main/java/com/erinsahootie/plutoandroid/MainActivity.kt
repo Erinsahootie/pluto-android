@@ -94,6 +94,21 @@ class MainActivity : ComponentActivity() {
         // Failed render (e.g. GPU not up yet) retries the same
         // frame at most this often instead of every vsync.
         private const val RETRY_MS = 1000L
+        // Rotation fires surfaceChanged several times (window
+        // resize + chrome relayout: 1080x1771 -> 1853 -> 1886
+        // in one flip). Sending every one to the engine meant
+        // a full re-layout per intermediate size, plus a full
+        // GPU render+readback of the OLD frame at each size,
+        // all serialized — seconds of black/stale canvas in
+        // both directions. Coalesce: only the size that
+        // survives this quiet window reaches the engine; the
+        // cached bitmap is stretched to the new surface
+        // immediately as the interim frame.
+        private const val RESIZE_DEBOUNCE_MS = 120L
+        // After a resize, wait this long for the re-laid-out
+        // frame before fetching the old frame at the new size
+        // (a static page may never emit a new seq).
+        private const val RESIZE_FRAME_WAIT_MS = 700L
     }
     private var handle: Long = -1
 
@@ -246,9 +261,21 @@ class MainActivity : ComponentActivity() {
                             @Volatile var surfaceGen = 0
                             var renderThread: java.util.concurrent.ExecutorService? = null
                             @Volatile var renderBusy = false
-                            // Reused per surface size (render thread only).
-                            var bitmap: Bitmap? = null
-                            var pixels: IntArray? = null
+                            // Last fetched frame (render thread only).
+                            // Kept across size changes AND surface
+                            // destroy/recreate: it is the interim
+                            // frame stretched to the new surface
+                            // while the engine re-lays out.
+                            @Volatile var bitmap: Bitmap? = null
+                            // Resize coalescing state.
+                            val resizeHandler = android.os.Handler(
+                                android.os.Looper.getMainLooper())
+                            @Volatile var resizePending = false
+                            @Volatile var sentVw = 0
+                            @Volatile var sentVh = 0
+                            @Volatile var seqAtResize = -1L
+                            @Volatile var resizeSentAtMs = 0L
+                            @Volatile var interimDirty = false
 
                             val vsync = object : Choreographer.FrameCallback {
                                 override fun doFrame(frameTimeNanos: Long) {
@@ -296,8 +323,27 @@ class MainActivity : ComponentActivity() {
                                     }
                                     return // no frame yet; sizeDirty stays set
                                 }
-                                val fetchNeeded = sizeDirty || seq != renderedSeq
-                                if (!fetchNeeded && !zoomState.dirty) return
+                                var fetchNeeded = sizeDirty || seq != renderedSeq
+                                // While a resize is still coalescing,
+                                // or the engine has not yet emitted
+                                // the re-laid-out frame, fetching
+                                // would render+readback the OLD
+                                // frame at a throwaway size (the
+                                // rotation slowdown). Stretch the
+                                // cached bitmap instead; fetch once
+                                // the new seq lands, or after the
+                                // wait expires (static page).
+                                if (fetchNeeded && bitmap != null &&
+                                    seq == renderedSeq &&
+                                    (resizePending ||
+                                        (seq <= seqAtResize &&
+                                            System.currentTimeMillis() -
+                                                resizeSentAtMs <
+                                                RESIZE_FRAME_WAIT_MS))) {
+                                    fetchNeeded = false
+                                }
+                                if (!fetchNeeded && !zoomState.dirty &&
+                                    !interimDirty) return
                                 // Backoff applies even while sizeDirty:
                                 // a failed render never clears it, so
                                 // exempting sizeDirty here retried a
@@ -335,57 +381,154 @@ class MainActivity : ComponentActivity() {
                                 val zScale = zoomState.scale
                                 val zPanX = zoomState.panX
                                 val zPanY = zoomState.panY
-                                if (!fetch && bitmap != null &&
-                                    bitmap!!.width == w && bitmap!!.height == ht) {
-                                    // Zoom-only redraw: reuse the
-                                    // cached frame, no engine render.
+                                if (!fetch && bitmap != null) {
+                                    // Zoom-only or interim redraw:
+                                    // reuse the cached frame (drawFrame
+                                    // stretches it to the surface),
+                                    // no engine render/readback.
                                     drawFrame(w, ht, seq, gen, zScale, zPanX, zPanY)
+                                    if (surfaceW == w && surfaceH == ht)
+                                        interimDirty = false
                                     return
                                 }
-                                val rgba = PlutoNative.renderBitmap(handle, w, ht)
-                                if (rgba == null || rgba.size != w * ht * 4) {
-                                    Log.e(TAG, "renderBitmap null/wrong size seq=$seq " +
-                                        "${w}x$ht got=${rgba?.size}")
+                                val fetchStart = System.currentTimeMillis()
+                                // Damage-encoded frame: 16-byte LE
+                                // header (x,y,w,h dirty rect) +
+                                // that rect's RGBA rows. Only the
+                                // dirty region crosses JNI, gets
+                                // copied, and gets drawn.
+                                val enc = PlutoNative.renderBitmap(handle, w, ht)
+                                if (enc == null || enc.size < 16) {
+                                    Log.e(TAG, "renderBitmap null/short seq=$seq " +
+                                        "${w}x$ht got=${enc?.size}")
                                     markFailed(seq, w, ht, gen)
                                     return
                                 }
+                                val hdr = java.nio.ByteBuffer.wrap(enc, 0, 16)
+                                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                                val dx = hdr.int; val dy = hdr.int
+                                val dw = hdr.int; val dh = hdr.int
+                                if (dw < 0 || dh < 0 || dx < 0 || dy < 0 ||
+                                    dx + dw > w || dy + dh > ht ||
+                                    enc.size != 16 + dw * dh * 4) {
+                                    Log.e(TAG, "renderBitmap bad damage " +
+                                        "$dx,$dy ${dw}x$dh for ${w}x$ht " +
+                                        "bytes=${enc.size}")
+                                    markFailed(seq, w, ht, gen)
+                                    return
+                                }
+                                if (dw == 0 || dh == 0) {
+                                    // Frame identical to the last:
+                                    // no copy, no surface draw.
+                                    Log.i(TAG, "fetch seq=$seq damage=none")
+                                    if (gen != surfaceGen) return
+                                    renderedSeq = seq
+                                    if (surfaceW == w && surfaceH == ht) {
+                                        sizeDirty = false; interimDirty = false
+                                    }
+                                    failedSeq = -1L
+                                    return
+                                }
                                 var bmp = bitmap
-                                var px = pixels
-                                if (bmp == null || bmp.width != w || bmp.height != ht) {
-                                    bmp?.recycle()
-                                    bmp = Bitmap.createBitmap(w, ht, Bitmap.Config.ARGB_8888)
-                                    px = IntArray(w * ht)
-                                    bitmap = bmp; pixels = px
+                                val fullFrame = dx == 0 && dy == 0 &&
+                                    dw == w && dh == ht
+                                if (bmp == null || bmp.width != w ||
+                                    bmp.height != ht || fullFrame) {
+                                    if (!fullFrame) {
+                                        // Region update but no cached
+                                        // frame at this size to patch:
+                                        // cannot composite — treat as
+                                        // failure so backoff retries;
+                                        // core sends full after a size
+                                        // change, so this is a bug path.
+                                        Log.e(TAG, "damage region without " +
+                                            "cached ${w}x$ht frame")
+                                        markFailed(seq, w, ht, gen)
+                                        return
+                                    }
+                                    // Do not recycle the old bitmap
+                                    // until the new frame is in hand:
+                                    // it stays the interim frame if
+                                    // anything below fails.
+                                    if (bmp == null || bmp.width != w ||
+                                        bmp.height != ht) {
+                                        bmp = Bitmap.createBitmap(
+                                            w, ht, Bitmap.Config.ARGB_8888)
+                                    }
+                                    // ARGB_8888 buffer layout is
+                                    // RGBA bytes: copies straight in.
+                                    bmp.copyPixelsFromBuffer(
+                                        java.nio.ByteBuffer.wrap(
+                                            enc, 16, dw * dh * 4))
+                                    bitmap = bmp
+                                } else {
+                                    // Patch only the dirty rect into
+                                    // the cached frame.
+                                    val region = Bitmap.createBitmap(
+                                        dw, dh, Bitmap.Config.ARGB_8888)
+                                    region.copyPixelsFromBuffer(
+                                        java.nio.ByteBuffer.wrap(
+                                            enc, 16, dw * dh * 4))
+                                    android.graphics.Canvas(bmp)
+                                        .drawBitmap(region, dx.toFloat(),
+                                            dy.toFloat(), null)
+                                    region.recycle()
                                 }
-                                for (i in px!!.indices) {
-                                    val o = i * 4
-                                    px[i] = (rgba[o + 3].toInt() and 0xff shl 24) or
-                                        (rgba[o].toInt() and 0xff shl 16) or
-                                        (rgba[o + 1].toInt() and 0xff shl 8) or
-                                        (rgba[o + 2].toInt() and 0xff)
-                                }
-                                bmp!!.setPixels(px, 0, w, 0, 0, w, ht)
-                                drawFrame(w, ht, seq, gen, zScale, zPanX, zPanY)
+                                Log.i(TAG, "fetch seq=$seq damage=${dw}x$dh" +
+                                    "@$dx,$dy of ${w}x$ht in " +
+                                    "${System.currentTimeMillis() - fetchStart}ms")
+                                drawFrame(w, ht, seq, gen, zScale, zPanX, zPanY,
+                                    if (fullFrame) null
+                                    else android.graphics.Rect(dx, dy, dx + dw, dy + dh))
                                 if (gen != surfaceGen) return
                                 renderedSeq = seq
-                                if (surfaceW == w && surfaceH == ht) sizeDirty = false
+                                if (surfaceW == w && surfaceH == ht) {
+                                    sizeDirty = false; interimDirty = false
+                                }
                                 failedSeq = -1L
                             }
 
+                            // damage: dirty rect in frame px, or
+                            // null for a full draw. A damage draw
+                            // locks only that region of the
+                            // surface (transformed by stretch +
+                            // zoom + pan, padded for filtering)
+                            // and does not clear to black first.
                             fun drawFrame(w: Int, ht: Int, seq: Long, gen: Int,
-                                          zScale: Float, zPanX: Float, zPanY: Float) {
+                                          zScale: Float, zPanX: Float, zPanY: Float,
+                                          damage: android.graphics.Rect? = null) {
                                 val bmp = bitmap ?: return
                                 if (!running || gen != surfaceGen) return
-                                val canvas = surfaceHolder.lockCanvas()
+                                val sx = zScale * w / bmp.width
+                                val sy = zScale * ht / bmp.height
+                                val dirty = damage?.let { d ->
+                                    val pad = 2
+                                    android.graphics.Rect(
+                                        (d.left * sx + zPanX).toInt() - pad,
+                                        (d.top * sy + zPanY).toInt() - pad,
+                                        (d.right * sx + zPanX).toInt() + pad + 1,
+                                        (d.bottom * sy + zPanY).toInt() + pad + 1)
+                                        .apply {
+                                            intersect(0, 0, w, ht)
+                                        }
+                                }
+                                val canvas = if (dirty != null && !dirty.isEmpty)
+                                    surfaceHolder.lockCanvas(dirty)
+                                else surfaceHolder.lockCanvas()
                                 if (canvas == null) {
                                     Log.w(TAG, "lockCanvas null seq=$seq")
                                     markFailed(seq, w, ht, gen)
                                     return
                                 }
                                 try {
-                                    canvas.drawColor(android.graphics.Color.BLACK)
+                                    if (dirty == null)
+                                        canvas.drawColor(android.graphics.Color.BLACK)
                                     val m = Matrix()
-                                    m.postScale(zScale, zScale)
+                                    // Stretch a cached frame from the
+                                    // old surface size to this one
+                                    // (interim rotation frame); a
+                                    // same-size frame scales by 1.
+                                    m.postScale(sx, sy)
                                     m.postTranslate(zPanX, zPanY)
                                     canvas.drawBitmap(bmp, m,
                                         Paint(Paint.FILTER_BITMAP_FLAG))
@@ -422,7 +565,26 @@ class MainActivity : ComponentActivity() {
                                 }
                                 Choreographer.getInstance().postFrameCallback(vsync)
                             }
+                            // Send the coalesced resize to the
+                            // engine (main thread). Only a viewport
+                            // that actually changed is sent.
+                            fun sendResize(vw: Int, vh: Int, gen: Int) {
+                                if (gen != surfaceGen || !running) return
+                                resizePending = false
+                                if (vw == sentVw && vh == sentVh) {
+                                    Log.i(TAG, "resize ${vw}x$vh unchanged, skipped")
+                                    return
+                                }
+                                sentVw = vw; sentVh = vh
+                                seqAtResize = PlutoNative.frameSeq(handle)
+                                resizeSentAtMs = System.currentTimeMillis()
+                                sizeDirty = true
+                                Log.i(TAG, "resize viewport=${vw}x$vh seq=$seqAtResize")
+                                PlutoNative.resize(handle, vw, vh)
+                            }
+
                             override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {
+                                if (w == surfaceW && ht == surfaceH) return
                                 // Engine viewport in dp, not raw
                                 // pixels: mobile-width layout,
                                 // readable text, crisp render.
@@ -434,22 +596,44 @@ class MainActivity : ComponentActivity() {
                                 val vh = (ht / density).roundToInt().coerceAtLeast(1)
                                 Log.i(TAG, "surfaceChanged ${w}x$ht density=$density viewport=${vw}x$vh")
                                 surfaceW = w; surfaceH = ht
-                                sizeDirty = true
-                                PlutoNative.resize(handle, vw, vh)
+                                // Interim: stretch the cached frame
+                                // to the new surface on the next
+                                // vsync instead of sitting black /
+                                // stale while the engine re-lays out.
+                                interimDirty = true
+                                val gen = surfaceGen
+                                resizeHandler.removeCallbacksAndMessages(null)
+                                if (sentVw == 0) {
+                                    // First size: no debounce, do
+                                    // not delay first layout.
+                                    sendResize(vw, vh, gen)
+                                } else {
+                                    resizePending = true
+                                    resizeHandler.postDelayed(
+                                        { sendResize(vw, vh, gen) },
+                                        RESIZE_DEBOUNCE_MS)
+                                }
                             }
                             override fun surfaceDestroyed(h: SurfaceHolder) {
                                 // Invalidate any in-flight render first.
                                 surfaceGen++
                                 running = false
+                                resizePending = false
+                                resizeHandler.removeCallbacksAndMessages(null)
                                 Choreographer.getInstance().removeFrameCallback(vsync)
                                 val exec = renderThread; renderThread = null
                                 exec?.shutdown()
-                                if (exec == null ||
-                                    exec.awaitTermination(500, TimeUnit.MILLISECONDS)) {
-                                    bitmap?.recycle(); bitmap = null; pixels = null
-                                } else {
-                                    Log.w(TAG, "render thread busy at destroy; bitmap not recycled")
+                                if (exec != null &&
+                                    !exec.awaitTermination(500, TimeUnit.MILLISECONDS)) {
+                                    Log.w(TAG, "render thread busy at destroy")
                                 }
+                                // Keep the cached bitmap: if the
+                                // surface recreates (rotation can
+                                // destroy/recreate it), it is the
+                                // interim frame, not a black canvas.
+                                interimDirty = true
+                                sizeDirty = true
+                                surfaceW = 0; surfaceH = 0
                             }
                         })
                         val scaleDetector = ScaleGestureDetector(ctx,

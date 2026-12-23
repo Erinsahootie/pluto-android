@@ -130,6 +130,75 @@ fn valid_render_size(width: i32, height: i32) -> bool {
         && (width as i64) * (height as i64) <= 32_000_000
 }
 
+/// Damage-only repaint encoding: 16-byte little-endian header
+/// (x, y, w, h of the dirty rect in surface px) followed by
+/// that rect's RGBA8 rows. The engine's DisplayList damage is
+/// the content-bounds union, not a changed region, so the
+/// changed region is computed here by diffing against the
+/// previous frame. Full frame when there is no previous frame
+/// at this size or the damage covers >90% (region copy would
+/// cost more than it saves); w=h=0 when nothing changed, so
+/// the shell can skip the copy and the surface draw entirely.
+/// GPU render+readback are still full-frame (the embed
+/// renderer has no damage-scissor API); what this saves is
+/// the JNI transfer, the bitmap copy, and the surface blit —
+/// the per-frame CPU costs on the shell side.
+#[cfg_attr(not(feature = "engine"), allow(dead_code))]
+fn encode_damage(prev: Option<&[u8]>, cur: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let full = |cur: &[u8]| {
+        let mut out = Vec::with_capacity(16 + cur.len());
+        for v in [0u32, 0, width, height] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(cur);
+        out
+    };
+    let Some(prev) = prev.filter(|p| p.len() == cur.len() && cur.len() == w * h * 4) else {
+        return full(cur);
+    };
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+    for y in 0..h {
+        let row = y * w * 4;
+        let (prow, crow) = (&prev[row..row + w * 4], &cur[row..row + w * 4]);
+        if prow == crow {
+            continue;
+        }
+        y0 = y0.min(y);
+        y1 = y + 1;
+        // First/last changed pixel in the row.
+        let first = (0..w).find(|&x| prow[x * 4..x * 4 + 4] != crow[x * 4..x * 4 + 4]);
+        let last = (0..w)
+            .rev()
+            .find(|&x| prow[x * 4..x * 4 + 4] != crow[x * 4..x * 4 + 4]);
+        if let (Some(f), Some(l)) = (first, last) {
+            x0 = x0.min(f);
+            x1 = x1.max(l + 1);
+        }
+    }
+    if y1 == 0 {
+        // Identical frame: header only.
+        let mut out = Vec::with_capacity(16);
+        for v in [0u32; 4] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        return out;
+    }
+    let (dw, dh) = (x1 - x0, y1 - y0);
+    if dw * dh * 10 > w * h * 9 {
+        return full(cur);
+    }
+    let mut out = Vec::with_capacity(16 + dw * dh * 4);
+    for v in [x0 as u32, y0 as u32, dw as u32, dh as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for y in y0..y1 {
+        let start = (y * w + x0) * 4;
+        out.extend_from_slice(&cur[start..start + dw * 4]);
+    }
+    out
+}
+
 fn with_browser<R>(handle: i64, f: impl FnOnce(&mut Browser) -> R) -> Option<R> {
     if handle < 0 {
         return None;
@@ -198,17 +267,26 @@ impl Browser {
         let _ = &self.url;
     }
     fn render_rgba(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
+        self.render(width, height, true)
+    }
+    /// Damage-encoded frame (see `encode_damage`) for the JNI
+    /// shell: only the dirty rect crosses to Kotlin.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    fn render_damage(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
+        self.render(width, height, false)
+    }
+    fn render(&mut self, width: u32, height: u32, full: bool) -> Option<Vec<u8>> {
         if width == 0 || height == 0 || width > 8192 || height > 8192 {
             return None;
         }
         self.poll();
         #[cfg(feature = "engine")]
         {
-            self.engine.as_mut()?.render_rgba(width, height)
+            self.engine.as_mut()?.render(width, height, full)
         }
         #[cfg(not(feature = "engine"))]
         {
-            let _ = (width, height);
+            let _ = (width, height, full);
             None
         }
     }
@@ -416,7 +494,9 @@ mod engine {
         Resize(i32, i32),
         Touch(i32, f32, f32),
         Key(i32),
-        Render(u32, u32, mpsc::Sender<Option<Vec<u8>>>),
+        // (width, height, full-frame?, reply). Full = raw RGBA
+        // for the C seam; otherwise damage-encoded for JNI.
+        Render(u32, u32, bool, mpsc::Sender<Option<Vec<u8>>>),
         Shutdown,
     }
 
@@ -430,6 +510,11 @@ mod engine {
         device: wgpu::Device,
         queue: wgpu::Queue,
         renderer: EmbedRenderer,
+        // Render target + readback staging cached per size
+        // (portrait/landscape pair): recreating an ~8MB
+        // texture+buffer on every frame made rotation and
+        // every scroll frame pay allocation + first-touch.
+        targets: Vec<(u32, u32, wgpu::Texture, wgpu::Buffer)>,
     }
 
     impl Engine {
@@ -495,9 +580,9 @@ mod engine {
                 *title = s.title.clone();
             }
         }
-        pub fn render_rgba(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
+        pub fn render(&mut self, width: u32, height: u32, full: bool) -> Option<Vec<u8>> {
             let (tx, rx) = mpsc::channel();
-            if self.tx.send(Cmd::Render(width, height, tx)).is_err() {
+            if self.tx.send(Cmd::Render(width, height, full, tx)).is_err() {
                 crate::plog!("render request failed, engine thread gone");
                 return None;
             }
@@ -571,7 +656,12 @@ mod engine {
         crate::plog!("HeadlessTab spawned");
         let mut frame: Option<Frame> = None;
         let mut gpu: Option<Gpu> = None;
+        // Previous rendered RGBA (w, h, bytes) for damage diff.
+        let mut prev_rgba: Option<(u32, u32, Vec<u8>)> = None;
         let mut dead_logged = false;
+        // A non-Resize command pulled while coalescing queued
+        // resizes; processed next iteration, order preserved.
+        let mut pending: Option<Cmd> = None;
         loop {
             // Drain engine events.
             rt.block_on(async {
@@ -616,15 +706,44 @@ mod engine {
                     }
                 }
             });
-            match rx.recv_timeout(Duration::from_millis(10)) {
+            let cmd = match pending.take() {
+                Some(c) => Ok(c),
+                None => rx.recv_timeout(Duration::from_millis(10)),
+            };
+            match cmd {
                 Ok(Cmd::Navigate(url)) => {
                     crate::plog!("engine navigate {url}");
                     EmbedView::navigate(&mut tab, &url);
                 }
-                Ok(Cmd::Resize(w, h)) => {
-                    vw = w.max(1) as f32;
-                    vh = h.max(1) as f32;
-                    EmbedView::resize(&mut tab, vw, vh);
+                Ok(Cmd::Resize(mut w, mut h)) => {
+                    // Coalesce resizes already queued behind
+                    // this one (rotation bursts): only the
+                    // last size is worth a full re-layout.
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            Cmd::Resize(nw, nh) => {
+                                w = nw;
+                                h = nh;
+                            }
+                            other => {
+                                pending = Some(other);
+                                break;
+                            }
+                        }
+                    }
+                    let (nw, nh) = (w.max(1) as f32, h.max(1) as f32);
+                    if nw == vw && nh == vh {
+                        crate::plog!("resize {nw}x{nh} unchanged, skipped");
+                    } else {
+                        vw = nw;
+                        vh = nh;
+                        let t = std::time::Instant::now();
+                        EmbedView::resize(&mut tab, vw, vh);
+                        crate::plog!(
+                            "resize {vw}x{vh} dispatched in {}ms",
+                            t.elapsed().as_millis()
+                        );
+                    }
                 }
                 Ok(Cmd::Touch(action, x, y)) => {
                     use pluto_embed::{InputEvent, Modifiers, PointerKind};
@@ -668,9 +787,32 @@ mod engine {
                         });
                     }
                 }
-                Ok(Cmd::Render(w, h, reply)) => {
+                Ok(Cmd::Render(w, h, full, reply)) => {
                     let out = frame.clone().and_then(|f| {
                         render_frame(&rt, &mut gpu, &f, (vw, vh), w, h)
+                    });
+                    let out = out.map(|rgba| {
+                        let encoded = if full {
+                            rgba.clone()
+                        } else {
+                            let prev = prev_rgba
+                                .as_ref()
+                                .filter(|(pw, ph, _)| *pw == w && *ph == h)
+                                .map(|(_, _, bytes)| bytes.as_slice());
+                            let enc = crate::encode_damage(prev, &rgba, w, h);
+                            let dw = u32::from_le_bytes(
+                                enc[8..12].try_into().unwrap_or([0; 4]));
+                            let dh = u32::from_le_bytes(
+                                enc[12..16].try_into().unwrap_or([0; 4]));
+                            crate::plog!(
+                                "damage {dw}x{dh} of {w}x{h} ({} bytes vs {})",
+                                enc.len(),
+                                rgba.len()
+                            );
+                            enc
+                        };
+                        prev_rgba = Some((w, h, rgba));
+                        encoded
                     });
                     let _ = reply.send(out);
                 }
@@ -726,27 +868,43 @@ mod engine {
                 }
             };
             let renderer = EmbedRenderer::new(&device, wgpu::TextureFormat::Rgba8Unorm);
-            *gpu = Some(Gpu { device, queue, renderer });
+            *gpu = Some(Gpu { device, queue, renderer, targets: Vec::new() });
         }
         let gpu = gpu.as_mut()?;
-        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("pluto-android frame"),
-            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let padded_row = (width * 4).div_ceil(256) * 256;
-        let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("pluto-android readback"),
-            size: (padded_row * height) as u64,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let idx = match gpu.targets.iter().position(|(w, h, _, _)| {
+            *w == width && *h == height
+        }) {
+            Some(i) => i,
+            None => {
+                let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("pluto-android frame"),
+                    size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                        | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let staging = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("pluto-android readback"),
+                    size: (padded_row * height) as u64,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                // Keep at most the portrait/landscape pair.
+                if gpu.targets.len() >= 2 {
+                    gpu.targets.remove(0);
+                }
+                gpu.targets.push((width, height, texture, staging));
+                gpu.targets.len() - 1
+            }
+        };
+        let texture = &gpu.targets[idx].2;
+        let staging = &gpu.targets[idx].3;
+        let target = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("pluto-android encoder"),
         });
@@ -876,7 +1034,7 @@ mod jni_bridge {
             crate::plog!("renderBitmap bad size {width}x{height}");
             return std::ptr::null_mut();
         }
-        match with_browser(handle, |b| b.render_rgba(width as u32, height as u32)) {
+        match with_browser(handle, |b| b.render_damage(width as u32, height as u32)) {
             Some(Some(bytes)) => match env.byte_array_from_slice(&bytes) {
                 Ok(arr) => arr.into_raw(),
                 Err(e) => {
@@ -994,6 +1152,39 @@ mod tests {
             "null out"
         );
         pluto_android_destroy(h);
+    }
+
+    #[test]
+    fn damage_encoding() {
+        let hdr = |enc: &[u8]| {
+            let g = |i: usize| u32::from_le_bytes(enc[i..i + 4].try_into().unwrap());
+            (g(0), g(4), g(8), g(12))
+        };
+        // 4x3 black frame; no prev -> full.
+        let prev = vec![0u8; 4 * 3 * 4];
+        let enc = encode_damage(None, &prev, 4, 3);
+        assert_eq!(hdr(&enc), (0, 0, 4, 3));
+        assert_eq!(enc.len(), 16 + prev.len());
+        // Identical -> header only, zero rect.
+        let enc = encode_damage(Some(&prev), &prev, 4, 3);
+        assert_eq!(hdr(&enc), (0, 0, 0, 0));
+        assert_eq!(enc.len(), 16);
+        // One pixel at (2,1) -> 1x1 rect carrying that pixel.
+        let mut cur = prev.clone();
+        cur[(1 * 4 + 2) * 4] = 255;
+        let enc = encode_damage(Some(&prev), &cur, 4, 3);
+        assert_eq!(hdr(&enc), (2, 1, 1, 1));
+        assert_eq!(&enc[16..], &[255, 0, 0, 0]);
+        // Two corners changed -> bounding rect, rows cropped.
+        let mut cur = prev.clone();
+        cur[0] = 9;
+        cur[(2 * 4 + 3) * 4 + 1] = 7;
+        // 4x3 damage is >90% of 4x3 -> full frame instead.
+        let enc = encode_damage(Some(&prev), &cur, 4, 3);
+        assert_eq!(hdr(&enc), (0, 0, 4, 3));
+        // Size mismatch prev -> full.
+        let enc = encode_damage(Some(&[0u8; 8]), &prev, 4, 3);
+        assert_eq!(hdr(&enc), (0, 0, 4, 3));
     }
 
     #[test]

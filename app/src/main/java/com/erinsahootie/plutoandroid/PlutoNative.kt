@@ -18,7 +18,13 @@ object PlutoNative {
      */
     external fun frameSeq(handle: Long): Long
 
-    /** Latest frame as RGBA8 bytes (width*height*4), or null. */
+    /**
+     * Latest frame, damage-encoded: 16-byte little-endian
+     * header (x, y, w, h dirty rect in surface px) + that
+     * rect's RGBA8 rows. Full frame = rect is the whole
+     * surface; w=h=0 = identical to the previous frame.
+     * Null on error / no frame yet.
+     */
     external fun renderBitmap(handle: Long, width: Int, height: Int): ByteArray?
     /** Null only if the JNI string allocation fails. */
     external fun title(handle: Long): String?
