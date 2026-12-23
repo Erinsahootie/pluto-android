@@ -14,6 +14,8 @@ import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -27,6 +29,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.text.input.ImeAction
@@ -36,6 +40,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
 
 // Pluto palette (house theme).
 val PlutoBg = Color(0xFF2E2E2E)
@@ -113,6 +118,11 @@ class MainActivity : ComponentActivity() {
         // frame before fetching the old frame at the new size
         // (a static page may never emit a new seq).
         private const val RESIZE_FRAME_WAIT_MS = 700L
+        // Scrollbar auto-hide: with touch input it shows only
+        // while scrolling (drag / fling / scrollbar drag) and
+        // fades this long after the last scroll activity.
+        // Once mouse input is detected it stays visible.
+        private const val SCROLLBAR_HIDE_MS = 1200L
     }
     private var handle: Long = -1
 
@@ -149,6 +159,37 @@ class MainActivity : ComponentActivity() {
         // viewportW, viewportH (CSS px).
         var scrollUi by remember { mutableStateOf<FloatArray?>(null) }
         val scrollUiState = rememberUpdatedState(scrollUi)
+        // Scrollbar visibility: touch = show only while
+        // scrolling, fade out SCROLLBAR_HIDE_MS after the
+        // last activity; mouse detected = always show
+        // (latched for the session, desktop-style).
+        var mouseDetected by remember { mutableStateOf(false) }
+        // Finger drag / fling / scrollbar drag in progress.
+        var scrollInteracting by remember { mutableStateOf(false) }
+        var lastScrollAt by remember { mutableLongStateOf(0L) }
+        var scrollbarVisible by remember { mutableStateOf(false) }
+        LaunchedEffect(mouseDetected, scrollInteracting, lastScrollAt) {
+            if (mouseDetected || scrollInteracting) {
+                scrollbarVisible = true
+            } else if (lastScrollAt > 0L) {
+                delay(SCROLLBAR_HIDE_MS)
+                scrollbarVisible = false
+            }
+        }
+        val scrollbarAlpha by animateFloatAsState(
+            if (scrollbarVisible) 1f else 0f, tween(250))
+        // Callbacks for the SurfaceView factory (touch /
+        // hover / generic-motion listeners live there).
+        val onMouseDetected = rememberUpdatedState<() -> Unit>({
+            if (!mouseDetected) {
+                mouseDetected = true
+                Log.i(TAG, "mouse input detected, scrollbar pinned visible")
+            }
+        })
+        val onScrollInteracting = rememberUpdatedState<(Boolean) -> Unit>({
+            scrollInteracting = it
+            if (!it) lastScrollAt = System.currentTimeMillis()
+        })
         val setZoomUi = rememberUpdatedState<(Float) -> Unit>({ zoomUi = it })
         fun go(u: String) {
             loading = true; status = "Loading $u …"
@@ -178,8 +219,20 @@ class MainActivity : ComponentActivity() {
                                     .order(java.nio.ByteOrder.LITTLE_ENDIAN)
                                 val st = FloatArray(6) { buf.getFloat(it * 4) }
                                 val prev = scrollUi
-                                if (prev == null || !prev.contentEquals(st))
+                                if (prev == null || !prev.contentEquals(st)) {
                                     scrollUi = st
+                                    // Actual scroll movement (drag,
+                                    // fling, anchor jump, reset on
+                                    // navigate) counts as activity:
+                                    // keeps the scrollbar up, then
+                                    // the hide timer runs from here.
+                                    // First state (prev == null) is
+                                    // not activity: start hidden.
+                                    if (prev != null &&
+                                        kotlin.math.abs(st[1] - prev[1]) > 0.5f)
+                                        lastScrollAt =
+                                            System.currentTimeMillis()
+                                }
                             }
                         }
                         val u = PlutoNative.currentUrl(handle)
@@ -687,10 +740,20 @@ class MainActivity : ComponentActivity() {
                         var flingVelX = 0f
                         val flingStep = object : Runnable {
                             override fun run() {
-                                if (!isAttachedToWindow) return
+                                if (!isAttachedToWindow) {
+                                    flingVelX = 0f; flingVelY = 0f
+                                    onScrollInteracting.value(false)
+                                    return
+                                }
                                 flingVelX *= 0.92f; flingVelY *= 0.92f
                                 if (kotlin.math.abs(flingVelX) < 60f &&
-                                    kotlin.math.abs(flingVelY) < 60f) return
+                                    kotlin.math.abs(flingVelY) < 60f) {
+                                    // Fling done: scrollbar hide
+                                    // timer starts now.
+                                    flingVelX = 0f; flingVelY = 0f
+                                    onScrollInteracting.value(false)
+                                    return
+                                }
                                 val d = zoomState.density
                                 PlutoNative.wheel(handle,
                                     width / 2f / d, height / 2f / d,
@@ -701,7 +764,38 @@ class MainActivity : ComponentActivity() {
                         }
                         fun stopFling() {
                             removeCallbacks(flingStep)
-                            flingVelX = 0f; flingVelY = 0f
+                            if (flingVelX != 0f || flingVelY != 0f) {
+                                flingVelX = 0f; flingVelY = 0f
+                                // Tap stopped the fling: that is
+                                // the end of scroll activity
+                                // (a following drag re-raises it).
+                                onScrollInteracting.value(false)
+                            }
+                        }
+                        fun isMouseEvent(e: MotionEvent): Boolean =
+                            e.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE ||
+                                (e.source and MotionEvent.SOURCE_MOUSE) ==
+                                    MotionEvent.SOURCE_MOUSE
+                        // Mouse hover / wheel never reach the
+                        // touch listener. Detecting either pins
+                        // the scrollbar visible; the wheel also
+                        // scrolls the page (CSS px per notch).
+                        setOnHoverListener { _, e ->
+                            if (isMouseEvent(e)) onMouseDetected.value()
+                            false
+                        }
+                        setOnGenericMotionListener { _, e ->
+                            if (isMouseEvent(e)) onMouseDetected.value()
+                            if (e.actionMasked == MotionEvent.ACTION_SCROLL) {
+                                val d = zoomState.density
+                                PlutoNative.wheel(handle,
+                                    e.x / d, e.y / d,
+                                    e.getAxisValue(
+                                        MotionEvent.AXIS_HSCROLL) * 60f,
+                                    -e.getAxisValue(
+                                        MotionEvent.AXIS_VSCROLL) * 60f)
+                                true
+                            } else false
                         }
                         fun engineTouch(action: Int, x: Float, y: Float) {
                             // Screen px -> frame px -> CSS px.
@@ -710,6 +804,7 @@ class MainActivity : ComponentActivity() {
                             PlutoNative.touch(handle, action, ex, ey)
                         }
                         setOnTouchListener { _, e ->
+                            if (isMouseEvent(e)) onMouseDetected.value()
                             scaleDetector.onTouchEvent(e)
                             tapDetector.onTouchEvent(e)
                             if (e.pointerCount > 1 || scaleDetector.isInProgress) {
@@ -758,6 +853,8 @@ class MainActivity : ComponentActivity() {
                                             val dy = e.y - downY
                                             if (dx * dx + dy * dy > 24f * 24f) {
                                                 dragScrolling = true
+                                                onScrollInteracting
+                                                    .value(true)
                                                 // Release the page
                                                 // pointer: this is a
                                                 // scroll, not a drag
@@ -784,7 +881,15 @@ class MainActivity : ComponentActivity() {
                                             if (kotlin.math.abs(flingVelX) > 300f ||
                                                 kotlin.math.abs(flingVelY) > 300f) {
                                                 Log.i(TAG, "fling vx=$flingVelX vy=$flingVelY")
+                                                // Stays "interacting"
+                                                // until the fling decays
+                                                // (flingStep clears it).
                                                 postDelayed(flingStep, 16)
+                                            } else {
+                                                flingVelX = 0f
+                                                flingVelY = 0f
+                                                onScrollInteracting
+                                                    .value(false)
                                             }
                                         } else {
                                             engineTouch(1, e.x, e.y)
@@ -795,6 +900,7 @@ class MainActivity : ComponentActivity() {
                                     MotionEvent.ACTION_CANCEL -> {
                                         if (!dragScrolling)
                                             engineTouch(3, e.x, e.y)
+                                        else onScrollInteracting.value(false)
                                         velocity?.recycle(); velocity = null
                                         dragScrolling = false
                                     }
@@ -807,13 +913,20 @@ class MainActivity : ComponentActivity() {
                 },
                 modifier = Modifier.fillMaxSize()
             )
-            // Vertical scrollbar: visible whenever the page
-            // can scroll. Press/drag on the rail jumps and
-            // drags the thumb (thumb centre follows finger).
+            // Vertical scrollbar: only when the page can
+            // scroll AND (mouse detected, or touch-scrolling
+            // now / within the hide delay). Fades via alpha;
+            // while hidden or fading out it is not composed
+            // with pointer input, so the invisible rail never
+            // eats page touches at the right edge. Press/drag
+            // on the rail jumps and drags the thumb (thumb
+            // centre follows finger).
             scrollUi?.let { st ->
                 val maxY = st[3]; val viewH = st[5]
-                if (maxY > 0f && viewH > 0f) {
-                    BoxWithConstraints(Modifier.fillMaxSize()) {
+                if (maxY > 0f && viewH > 0f &&
+                    (scrollbarVisible || scrollbarAlpha > 0.01f)) {
+                    BoxWithConstraints(Modifier.fillMaxSize()
+                        .graphicsLayer(alpha = scrollbarAlpha)) {
                         val trackH = maxHeight
                         val thumbFrac = (viewH / (viewH + maxY)).coerceIn(0.05f, 1f)
                         val thumbH = (trackH * thumbFrac).coerceAtLeast(48.dp)
@@ -821,10 +934,22 @@ class MainActivity : ComponentActivity() {
                         val frac = (st[1] / maxY).coerceIn(0f, 1f)
                         Box(Modifier.align(Alignment.CenterEnd)
                             .fillMaxHeight().width(22.dp)
-                            .pointerInput(Unit) {
+                            .then(if (scrollbarVisible)
+                                Modifier.pointerInput(Unit) {
                                 awaitPointerEventScope {
                                     while (true) {
                                         val down = awaitFirstDown()
+                                        if (down.type == PointerType.Mouse &&
+                                            !mouseDetected) {
+                                            mouseDetected = true
+                                            Log.i(TAG, "mouse input " +
+                                                "detected, scrollbar " +
+                                                "pinned visible")
+                                        }
+                                        // Dragging the scrollbar is
+                                        // scroll activity: keep it
+                                        // visible until release.
+                                        scrollInteracting = true
                                         fun applyAt(yPx: Float) {
                                             val cur = scrollUiState.value
                                                 ?: return
@@ -858,11 +983,14 @@ class MainActivity : ComponentActivity() {
                                                 applyAt(change.position.y)
                                             change.consume()
                                         }
+                                        scrollInteracting = false
+                                        lastScrollAt =
+                                            System.currentTimeMillis()
                                         Log.i(TAG, "scrollbar drag y=" +
                                             scrollUiState.value?.get(1))
                                     }
                                 }
-                            }) {
+                                } else Modifier)) {
                             // Rail
                             Box(Modifier.align(Alignment.CenterEnd)
                                 .fillMaxHeight().width(10.dp)
