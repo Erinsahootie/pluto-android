@@ -14,6 +14,7 @@ import android.view.Choreographer
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.setContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -90,6 +91,7 @@ private fun TabScrollArrow(
     onInteract: () -> Unit
 ) {
     var pressed by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
     Box(
         Modifier.width(36.dp).height(44.dp)
             .background(
@@ -104,7 +106,7 @@ private fun TabScrollArrow(
                 detectTapGestures(onPress = {
                     pressed = true
                     onInteract()
-                    val pageJob = coroutineScope.launch {
+                    val pageJob = scope.launch {
                         scrollState.animateScrollTo(
                             (scrollState.value +
                                 direction * stepPx)
@@ -116,7 +118,7 @@ private fun TabScrollArrow(
                     if (released == null) {
                         // Held: continuous scroll till release.
                         pageJob.cancel()
-                        val holdJob = coroutineScope.launch {
+                        val holdJob = scope.launch {
                             while (true) {
                                 val moved = scrollState.scrollBy(
                                     direction * holdStepPx)
@@ -231,7 +233,7 @@ class MainActivity : ComponentActivity() {
         // Edge-to-edge + safeDrawing padding in the chrome:
         // the tab strip can never slide under the status
         // clock, whatever the theme/decor does.
-        androidx.activity.enableEdgeToEdge()
+        enableEdgeToEdge()
         setContent {
             // Cap font scale: at huge accessibility scales
             // sp text blew the chrome up until tabs/address
@@ -1411,25 +1413,36 @@ class MainActivity : ComponentActivity() {
                                     showTabs("tab select")
                                 }
                         ) {
-                            // Title: single line, capped width,
-                            // fades out at the right edge
-                            // (gradient to tab colour) with
-                            // ellipsis under it — a long title
-                            // can never widen/wrap the strip
-                            // or shove +/▲ off screen.
+                            // Title: single line, capped width.
+                            // Narrow right-edge fade ONLY when
+                            // the title actually overflows (per
+                            // Hootie spec) — no always-on slab,
+                            // no reserved fade padding, so a
+                            // fitting title renders untouched
+                            // and a long one can never widen/
+                            // wrap the strip or shove +/▲ off.
                             Box {
+                                var titleOverflow by remember(i, title, active) {
+                                    mutableStateOf(false)
+                                }
                                 Text((if (active) "▶ " else "") + title,
                                     color = Color.White,
                                     fontSize = 16.sp,
                                     maxLines = 1, softWrap = false,
                                     overflow = TextOverflow.Ellipsis,
+                                    onTextLayout = {
+                                        titleOverflow =
+                                            it.hasVisualOverflow
+                                    },
                                     modifier = Modifier.padding(
-                                        start = 12.dp, end = 30.dp,
+                                        start = 12.dp, end = 12.dp,
                                         top = 8.dp, bottom = 8.dp))
-                                Box(Modifier.align(Alignment.CenterEnd)
-                                    .width(30.dp).fillMaxHeight()
-                                    .background(Brush.horizontalGradient(
-                                        listOf(Color.Transparent, tabColor))))
+                                if (titleOverflow) {
+                                    Box(Modifier.align(Alignment.CenterEnd)
+                                        .width(16.dp).fillMaxHeight()
+                                        .background(Brush.horizontalGradient(
+                                            listOf(Color.Transparent, tabColor))))
+                                }
                             }
                         }
                     }
