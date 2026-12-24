@@ -141,6 +141,53 @@ private fun TabScrollArrow(
 }
 
 /**
+ * Back / Forward arrow: big glyph, white when live, dim
+ * grey when history has nowhere to go.
+ */
+@Composable
+private fun NavArrow(label: String, enabled: Boolean,
+                     onClick: () -> Unit) {
+    IconButton(onClick = onClick, enabled = enabled,
+        modifier = Modifier.size(36.dp)) {
+        Text(label, fontSize = 30.sp,
+            color = if (enabled) Color.White
+                else Color(0xFF666666))
+    }
+}
+
+/** Mouse hover enter/exit (touch/pen events ignored). */
+private fun Modifier.mouseHover(onEnter: () -> Unit,
+                                onExit: () -> Unit): Modifier =
+    pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) {
+                val ev = awaitPointerEvent()
+                if (ev.changes.none {
+                        it.type == PointerType.Mouse })
+                    continue
+                when (ev.type) {
+                    PointerEventType.Enter -> onEnter()
+                    PointerEventType.Exit -> onExit()
+                    else -> {}
+                }
+            }
+        }
+    }
+
+/** Vertical swipe: onSwipe(total dy px) on release. */
+private fun Modifier.verticalSwipe(
+    onSwipe: (Float) -> Unit): Modifier =
+    pointerInput(Unit) {
+        var totalY = 0f
+        detectVerticalDragGestures(
+            onDragStart = { totalY = 0f },
+            onVerticalDrag = { change, dy ->
+                change.consume(); totalY += dy
+            },
+            onDragEnd = { onSwipe(totalY) })
+    }
+
+/**
  * Pinch-zoom transform over the rendered frame, plus the
  * display density used for the engine viewport.
  *
@@ -331,6 +378,12 @@ class MainActivity : ComponentActivity() {
             if (tabsVisible) Log.i(TAG, "tabs hide ($why)")
             tabsVisible = false
         }
+        // Mouse left a tab control: auto-hide timer runs
+        // from now (shared by Tabs button + tab strip).
+        fun endTabsHover() {
+            tabsHover = false
+            tabsInteractAt = System.currentTimeMillis()
+        }
         LaunchedEffect(tabsVisible, tabsInteractAt, tabsHover,
             scrollInteracting) {
             if (!tabsVisible) return@LaunchedEffect
@@ -382,17 +435,16 @@ class MainActivity : ComponentActivity() {
             Log.i(TAG, "navigate url=$u result=$r")
             if (r != 0) { loading = false; status = "Failed to start load (result $r): $u" }
         }
-        fun goBack() {
-            val r = PlutoNative.goBack(handle)
-            Log.i(TAG, "goBack result=$r")
-            if (r == 0) { loading = true; status = "Going back …" }
-            else status = "Nothing to go back to"
-        }
-        fun goForward() {
-            val r = PlutoNative.goForward(handle)
-            Log.i(TAG, "goForward result=$r")
-            if (r == 0) { loading = true; status = "Going forward …" }
-            else status = "Nothing to go forward to"
+        fun goHistory(back: Boolean) {
+            val r = if (back) PlutoNative.goBack(handle)
+                else PlutoNative.goForward(handle)
+            Log.i(TAG, "goHistory back=$back result=$r")
+            if (r == 0) {
+                loading = true
+                status = if (back) "Going back …"
+                    else "Going forward …"
+            } else status = if (back) "Nothing to go back to"
+                else "Nothing to go forward to"
         }
         // System Back traverses history while there is
         // somewhere to go; at the oldest entry it falls
@@ -400,7 +452,7 @@ class MainActivity : ComponentActivity() {
         // Fully qualified: same scope-ambiguity family as the
         // AnimatedVisibility fix, no import to resolve wrong.
         androidx.activity.compose.BackHandler(enabled = canBack) {
-            goBack()
+            goHistory(back = true)
         }
         // Poll the engine title: nothing else ever called
         // title(), so the tab label could never change.
@@ -473,20 +525,8 @@ class MainActivity : ComponentActivity() {
             // reveals. Large text for readability.
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
-                // Back / Forward: big glyphs, white when live,
-                // dim grey when history has nowhere to go.
-                IconButton(onClick = { goBack() }, enabled = canBack,
-                    modifier = Modifier.size(36.dp)) {
-                    Text("‹", fontSize = 30.sp,
-                        color = if (canBack) Color.White
-                            else Color(0xFF666666))
-                }
-                IconButton(onClick = { goForward() }, enabled = canForward,
-                    modifier = Modifier.size(36.dp)) {
-                    Text("›", fontSize = 30.sp,
-                        color = if (canForward) Color.White
-                            else Color(0xFF666666))
-                }
+                NavArrow("‹", canBack) { goHistory(back = true) }
+                NavArrow("›", canForward) { goHistory(back = false) }
                 Surface(
                     color = if (tabsVisible) PlutoAccent else PlutoHover,
                     shape = RoundedCornerShape(8.dp),
@@ -498,40 +538,16 @@ class MainActivity : ComponentActivity() {
                                 else showTabs("Tabs tap")
                             })
                         }
-                        .pointerInput(Unit) {
-                            var totalY = 0f
-                            detectVerticalDragGestures(
-                                onDragStart = { totalY = 0f },
-                                onVerticalDrag = { change, dy ->
-                                    change.consume(); totalY += dy
-                                },
-                                onDragEnd = {
-                                    if (totalY > 40f) showTabs("Tabs swipe down")
-                                    else if (totalY < -40f) hideTabs("Tabs swipe up")
-                                })
+                        .verticalSwipe { totalY ->
+                            if (totalY > 40f) showTabs("Tabs swipe down")
+                            else if (totalY < -40f) hideTabs("Tabs swipe up")
                         }
-                        .pointerInput(Unit) {
-                            awaitPointerEventScope {
-                                while (true) {
-                                    val ev = awaitPointerEvent()
-                                    if (ev.changes.none {
-                                            it.type == PointerType.Mouse })
-                                        continue
-                                    when (ev.type) {
-                                        PointerEventType.Enter -> {
-                                            tabsHover = true
-                                            showTabs("mouse hover Tabs")
-                                        }
-                                        PointerEventType.Exit -> {
-                                            tabsHover = false
-                                            tabsInteractAt =
-                                                System.currentTimeMillis()
-                                        }
-                                        else -> {}
-                                    }
-                                }
-                            }
-                        }
+                        .mouseHover(
+                            onEnter = {
+                                tabsHover = true
+                                showTabs("mouse hover Tabs")
+                            },
+                            onExit = { endTabsHover() })
                 ) {
                     Text((if (tabsVisible) "▲ Tabs" else "▼ Tabs") +
                         if (tabs.size > 1) " (${tabs.size})" else "",
@@ -1243,17 +1259,12 @@ class MainActivity : ComponentActivity() {
                                 awaitPointerEventScope {
                                     while (true) {
                                         val down = awaitFirstDown()
-                                        if (down.type == PointerType.Mouse &&
-                                            !mouseDetected) {
-                                            mouseDetected = true
-                                            Log.i(TAG, "mouse input " +
-                                                "detected, scrollbar " +
-                                                "pinned visible")
-                                        }
+                                        if (down.type == PointerType.Mouse)
+                                            onMouseDetected.value()
                                         // Dragging the scrollbar is
                                         // scroll activity: keep it
                                         // visible until release.
-                                        scrollInteracting = true
+                                        onScrollInteracting.value(true)
                                         fun applyAt(yPx: Float) {
                                             val cur = scrollUiState.value
                                                 ?: return
@@ -1287,9 +1298,7 @@ class MainActivity : ComponentActivity() {
                                                 applyAt(change.position.y)
                                             change.consume()
                                         }
-                                        scrollInteracting = false
-                                        lastScrollAt =
-                                            System.currentTimeMillis()
+                                        onScrollInteracting.value(false)
                                         Log.i(TAG, "scrollbar drag y=" +
                                             scrollUiState.value?.get(1))
                                     }
@@ -1352,38 +1361,14 @@ class MainActivity : ComponentActivity() {
                 Row(Modifier.fillMaxWidth()
                     .background(PlutoBg.copy(alpha = 0.97f))
                     .padding(horizontal = 4.dp, vertical = 8.dp)
-                    .pointerInput(Unit) {
-                        awaitPointerEventScope {
-                            while (true) {
-                                val ev = awaitPointerEvent()
-                                if (ev.changes.none {
-                                        it.type == PointerType.Mouse })
-                                    continue
-                                when (ev.type) {
-                                    PointerEventType.Enter ->
-                                        tabsHover = true
-                                    PointerEventType.Exit -> {
-                                        tabsHover = false
-                                        tabsInteractAt =
-                                            System.currentTimeMillis()
-                                    }
-                                    else -> {}
-                                }
-                            }
-                        }
-                    }
-                    .pointerInput(Unit) {
-                        var totalY = 0f
-                        detectVerticalDragGestures(
-                            onDragStart = { totalY = 0f },
-                            onVerticalDrag = { change, dy ->
-                                change.consume(); totalY += dy
-                            },
-                            onDragEnd = {
-                                if (totalY < -40f)
-                                    hideTabs("tabs swipe up")
-                            })
-                    }, verticalAlignment =
+                    .mouseHover(
+                        onEnter = { tabsHover = true },
+                        onExit = { endTabsHover() })
+                    .verticalSwipe { totalY ->
+                        if (totalY < -40f)
+                            hideTabs("tabs swipe up")
+                    },
+                    verticalAlignment =
                         Alignment.CenterVertically) {
                     // Fixed left arrow: pages the tab strip
                     // back one tab; dimmed at the start.

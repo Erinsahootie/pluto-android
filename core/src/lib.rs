@@ -415,16 +415,14 @@ impl Browser {
     /// to go (or no live engine); the shell disables its
     /// buttons / system-Back from `history_state` instead of
     /// guessing.
-    fn go_back(&mut self) -> bool {
+    fn go_history(&mut self, back: bool) -> bool {
         self.poll();
-        let Some(url) = self.history.back() else {
-            return false;
+        let url = if back {
+            self.history.back()
+        } else {
+            self.history.forward()
         };
-        self.traverse(url)
-    }
-    fn go_forward(&mut self) -> bool {
-        self.poll();
-        let Some(url) = self.history.forward() else {
+        let Some(url) = url else {
             return false;
         };
         self.traverse(url)
@@ -588,16 +586,17 @@ pub unsafe extern "C" fn pluto_android_navigate(handle: i64, url: *const c_char)
 /// -1 = nowhere to go / bad handle.
 #[no_mangle]
 pub extern "C" fn pluto_android_go_back(handle: i64) -> i32 {
-    match with_browser(handle, |b| b.go_back()) {
-        Some(true) => 0,
-        _ => -1,
-    }
+    go_history(handle, true)
 }
 
 /// Forward through session history: 0 / -1 as go_back.
 #[no_mangle]
 pub extern "C" fn pluto_android_go_forward(handle: i64) -> i32 {
-    match with_browser(handle, |b| b.go_forward()) {
+    go_history(handle, false)
+}
+
+fn go_history(handle: i64, back: bool) -> i32 {
+    match with_browser(handle, |b| b.go_history(back)) {
         Some(true) => 0,
         _ => -1,
     }
