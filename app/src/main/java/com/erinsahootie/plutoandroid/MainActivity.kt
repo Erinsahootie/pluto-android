@@ -35,6 +35,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -169,6 +170,16 @@ class MainActivity : ComponentActivity() {
         var activeTab by remember { mutableIntStateOf(0) }
         var status by remember { mutableStateOf("Loading https://example.com …") }
         var loading by remember { mutableStateOf(true) }
+        // Session history (core-owned, commit-recorded):
+        // polled below, drives the ‹ › buttons and whether
+        // system Back traverses or exits the app.
+        var canBack by remember { mutableStateOf(false) }
+        var canForward by remember { mutableStateOf(false) }
+        // Address field focus: committed URLs (link clicks,
+        // Back/Forward, redirects) sync into the field only
+        // while the user is not typing in it.
+        var urlFocused by remember { mutableStateOf(false) }
+        val urlFocusedState = rememberUpdatedState(urlFocused)
         val activeTabState = rememberUpdatedState(activeTab)
         val zoomState = remember { ZoomState() }
         var zoomUi by remember { mutableFloatStateOf(1f) }
@@ -251,6 +262,26 @@ class MainActivity : ComponentActivity() {
             Log.i(TAG, "navigate url=$u result=$r")
             if (r != 0) { loading = false; status = "Failed to start load (result $r): $u" }
         }
+        fun goBack() {
+            val r = PlutoNative.goBack(handle)
+            Log.i(TAG, "goBack result=$r")
+            if (r == 0) { loading = true; status = "Going back …" }
+            else status = "Nothing to go back to"
+        }
+        fun goForward() {
+            val r = PlutoNative.goForward(handle)
+            Log.i(TAG, "goForward result=$r")
+            if (r == 0) { loading = true; status = "Going forward …" }
+            else status = "Nothing to go forward to"
+        }
+        // System Back traverses history while there is
+        // somewhere to go; at the oldest entry it falls
+        // through to the default (exit), like other browsers.
+        // Fully qualified: same scope-ambiguity family as the
+        // AnimatedVisibility fix, no import to resolve wrong.
+        androidx.activity.compose.BackHandler(enabled = canBack) {
+            goBack()
+        }
         // Poll the engine title: nothing else ever called
         // title(), so the tab label could never change.
         DisposableEffect(handle) {
@@ -294,6 +325,17 @@ class MainActivity : ComponentActivity() {
                             lastUrl = u
                             Log.i(TAG, "currentUrl=$u")
                             if (loading) status = "Fetching $u …"
+                            // Keep the address bar honest after
+                            // link clicks / Back / redirects,
+                            // without fighting live typing.
+                            if (!urlFocusedState.value) url = u
+                        }
+                        val hs = PlutoNative.historyState(handle)
+                        val nb = (hs and 1) != 0
+                        val nf = (hs and 2) != 0
+                        if (nb != canBack || nf != canForward) {
+                            canBack = nb; canForward = nf
+                            Log.i(TAG, "history canBack=$nb canForward=$nf")
                         }
                     }
                     handler.postDelayed(this, 150)
@@ -311,6 +353,20 @@ class MainActivity : ComponentActivity() {
             // reveals. Large text for readability.
             Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically) {
+                // Back / Forward: big glyphs, white when live,
+                // dim grey when history has nowhere to go.
+                IconButton(onClick = { goBack() }, enabled = canBack,
+                    modifier = Modifier.size(36.dp)) {
+                    Text("‹", fontSize = 30.sp,
+                        color = if (canBack) Color.White
+                            else Color(0xFF666666))
+                }
+                IconButton(onClick = { goForward() }, enabled = canForward,
+                    modifier = Modifier.size(36.dp)) {
+                    Text("›", fontSize = 30.sp,
+                        color = if (canForward) Color.White
+                            else Color(0xFF666666))
+                }
                 Surface(
                     color = if (tabsVisible) PlutoAccent else PlutoHover,
                     shape = RoundedCornerShape(8.dp),
@@ -386,6 +442,7 @@ class MainActivity : ComponentActivity() {
                         unfocusedTextColor = Color.White
                     ),
                     modifier = Modifier.weight(1f).height(44.dp)
+                        .onFocusChanged { urlFocused = it.isFocused }
                 )
             }
             // Loading bar + status live at the bottom of the

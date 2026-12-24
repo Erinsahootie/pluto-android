@@ -88,6 +88,111 @@ fn normalize_url(input: &str) -> String {
     }
 }
 
+/// Session history, host-owned (the embed API has no
+/// back/forward: the desktop shell keeps the entries and
+/// traverses with `NavigateOptions::traversal`, Android does
+/// the same). Entries are recorded on navigation *commit*,
+/// not on the typed navigate, so redirects record their
+/// final URL and link clicks / JS navigations are captured.
+/// `replace` commits (`location.replace()`) overwrite the
+/// current entry instead of pushing. A traversal does not
+/// move `index` until its commit lands, so a failed load
+/// leaves history where it was; pressing Back again before
+/// the commit steps from the pending target.
+#[derive(Debug, Default)]
+struct History {
+    entries: Vec<String>,
+    index: Option<usize>,
+    pending: Option<usize>,
+}
+
+impl History {
+    /// Cap so a long session cannot grow entries unbounded.
+    const MAX_ENTRIES: usize = 100;
+
+    fn effective(&self) -> Option<usize> {
+        self.pending.or(self.index)
+    }
+    fn can_back(&self) -> bool {
+        self.effective().is_some_and(|i| i > 0)
+    }
+    fn can_forward(&self) -> bool {
+        self.effective()
+            .is_some_and(|i| i + 1 < self.entries.len())
+    }
+    /// A fresh typed navigation supersedes any traversal
+    /// still in flight.
+    fn fresh_navigation(&mut self) {
+        self.pending = None;
+    }
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    fn cancel_traversal(&mut self) {
+        self.pending = None;
+    }
+    fn commit(&mut self, url: &str, replace: bool) {
+        // The tab's initial blank page is not an entry, or
+        // Back from the first real page would land on it.
+        if url.is_empty() || url == "about:blank" {
+            return;
+        }
+        if let Some(p) = self.pending.take() {
+            if self.entries.get(p).map(String::as_str) == Some(url) {
+                self.index = Some(p);
+                return;
+            }
+            // Traversal redirected elsewhere: the landed URL
+            // replaces the target entry (what browsers do on
+            // a redirect during Back/Forward); forward
+            // entries past it stay reachable.
+            if let Some(slot) = self.entries.get_mut(p) {
+                *slot = url.to_string();
+            }
+            self.index = Some(p);
+            return;
+        }
+        if replace {
+            if let Some(i) = self.index {
+                self.entries[i] = url.to_string();
+                return;
+            }
+        }
+        // Reload / same-URL commit: no duplicate entry, or
+        // Back would appear to do nothing once.
+        if self
+            .index
+            .and_then(|i| self.entries.get(i))
+            .map(String::as_str)
+            == Some(url)
+        {
+            return;
+        }
+        let keep = self.index.map_or(0, |i| i + 1);
+        self.entries.truncate(keep);
+        self.entries.push(url.to_string());
+        if self.entries.len() > Self::MAX_ENTRIES {
+            let drop = self.entries.len() - Self::MAX_ENTRIES;
+            self.entries.drain(..drop);
+        }
+        self.index = Some(self.entries.len() - 1);
+    }
+    fn back(&mut self) -> Option<String> {
+        let cur = self.effective()?;
+        if cur == 0 {
+            return None;
+        }
+        self.pending = Some(cur - 1);
+        self.entries.get(cur - 1).cloned()
+    }
+    fn forward(&mut self) -> Option<String> {
+        let cur = self.effective()?;
+        if cur + 1 >= self.entries.len() {
+            return None;
+        }
+        self.pending = Some(cur + 1);
+        self.entries.get(cur + 1).cloned()
+    }
+}
+
 /// Viewport scroll state in CSS px, mirrored from the engine
 /// thread for the shell's scrollbar: offset, maximum offset
 /// (content - viewport, from the newest display list), and
@@ -111,6 +216,7 @@ pub struct Browser {
     width: i32,
     height: i32,
     scroll: ScrollState,
+    history: History,
     frame_seq: Arc<AtomicU64>,
     #[cfg(feature = "engine")]
     engine: Option<engine::Engine>,
@@ -238,6 +344,7 @@ impl Browser {
                 viewport_h: height.max(0) as f32,
                 ..Default::default()
             },
+            history: History::default(),
             #[cfg(feature = "engine")]
             engine: engine::Engine::new(width, height, frame_seq.clone(), data_dir),
             frame_seq,
@@ -252,6 +359,13 @@ impl Browser {
         let url = normalize_url(url);
         plog!("navigate handle-url={url}");
         self.url = url.clone();
+        // History entry lands on commit (engine build), so
+        // redirects/link clicks record the final URL. The
+        // skeleton build has no commits: record here so the
+        // history API is exercisable in host tests.
+        self.history.fresh_navigation();
+        #[cfg(not(feature = "engine"))]
+        self.history.commit(&url, false);
         #[cfg(feature = "engine")]
         {
             match &mut self.engine {
@@ -280,11 +394,67 @@ impl Browser {
     }
     fn poll(&mut self) {
         #[cfg(feature = "engine")]
-        if let Some(e) = &mut self.engine {
-            e.poll(&mut self.url, &mut self.title, &mut self.scroll);
+        {
+            let mut commits = Vec::new();
+            if let Some(e) = &mut self.engine {
+                e.poll(
+                    &mut self.url,
+                    &mut self.title,
+                    &mut self.scroll,
+                    &mut commits,
+                );
+            }
+            for (url, replace) in commits {
+                self.history.commit(&url, replace);
+            }
         }
         #[cfg(not(feature = "engine"))]
         let _ = &self.url;
+    }
+    /// Traverse session history. False when there is nowhere
+    /// to go (or no live engine); the shell disables its
+    /// buttons / system-Back from `history_state` instead of
+    /// guessing.
+    fn go_back(&mut self) -> bool {
+        self.poll();
+        let Some(url) = self.history.back() else {
+            return false;
+        };
+        self.traverse(url)
+    }
+    fn go_forward(&mut self) -> bool {
+        self.poll();
+        let Some(url) = self.history.forward() else {
+            return false;
+        };
+        self.traverse(url)
+    }
+    fn traverse(&mut self, url: String) -> bool {
+        plog!("traverse url={url}");
+        self.url = url.clone();
+        #[cfg(feature = "engine")]
+        {
+            let ok = match &mut self.engine {
+                Some(e) => e.navigate_traversal(&url),
+                None => false,
+            };
+            if !ok {
+                self.history.cancel_traversal();
+            }
+            ok
+        }
+        #[cfg(not(feature = "engine"))]
+        {
+            // Skeleton: no commit will arrive, land it now.
+            self.history.commit(&url, false);
+            true
+        }
+    }
+    /// Bit 0 = can go back, bit 1 = can go forward.
+    fn history_state(&mut self) -> i32 {
+        self.poll();
+        (self.history.can_back() as i32)
+            | ((self.history.can_forward() as i32) << 1)
     }
     fn render_rgba(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
         self.render(width, height, true)
@@ -412,6 +582,32 @@ pub unsafe extern "C" fn pluto_android_navigate(handle: i64, url: *const c_char)
         Some(true) => 0,
         _ => -1,
     }
+}
+
+/// Back through session history: 0 = traversal dispatched,
+/// -1 = nowhere to go / bad handle.
+#[no_mangle]
+pub extern "C" fn pluto_android_go_back(handle: i64) -> i32 {
+    match with_browser(handle, |b| b.go_back()) {
+        Some(true) => 0,
+        _ => -1,
+    }
+}
+
+/// Forward through session history: 0 / -1 as go_back.
+#[no_mangle]
+pub extern "C" fn pluto_android_go_forward(handle: i64) -> i32 {
+    match with_browser(handle, |b| b.go_forward()) {
+        Some(true) => 0,
+        _ => -1,
+    }
+}
+
+/// History availability bitmask: bit 0 can-back, bit 1
+/// can-forward; 0 on a bad handle.
+#[no_mangle]
+pub extern "C" fn pluto_android_history_state(handle: i64) -> i32 {
+    with_browser(handle, |b| b.history_state()).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -558,6 +754,7 @@ mod engine {
     //! dedicated thread; handles talk to it over channels.
     use pluto_embed::{
         Compositor, EmbedConfig, EmbedEvent, EmbedRenderer, EmbedView, Frame, JsEngineKind,
+        NavigateOptions,
     };
     use pluto_engine::headless::HeadlessTab;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -569,10 +766,15 @@ mod engine {
         pub url: String,
         pub title: String,
         pub scroll: crate::ScrollState,
+        // Committed navigations (url, replace) not yet drained
+        // into the Browser's session history by poll().
+        pub commits: Vec<(String, bool)>,
     }
 
     enum Cmd {
-        Navigate(String),
+        // (url, traversal?) — traversal = Back/Forward, fires
+        // popstate after commit in the worker.
+        Navigate(String, bool),
         Resize(i32, i32),
         Touch(i32, f32, f32),
         // Finger-drag wheel: viewport coords + CSS-px delta.
@@ -641,7 +843,13 @@ mod engine {
             }
         }
         pub fn navigate(&mut self, url: &str) -> bool {
-            match self.tx.send(Cmd::Navigate(url.to_string())) {
+            self.send_navigate(url, false)
+        }
+        pub fn navigate_traversal(&mut self, url: &str) -> bool {
+            self.send_navigate(url, true)
+        }
+        fn send_navigate(&mut self, url: &str, traversal: bool) -> bool {
+            match self.tx.send(Cmd::Navigate(url.to_string(), traversal)) {
                 Ok(()) => true,
                 Err(_) => {
                     crate::plog!("navigate failed: engine thread gone");
@@ -669,13 +877,15 @@ mod engine {
             url: &mut String,
             title: &mut String,
             scroll: &mut crate::ScrollState,
+            commits: &mut Vec<(String, bool)>,
         ) {
-            if let Ok(s) = self.shared.lock() {
+            if let Ok(mut s) = self.shared.lock() {
                 if !s.url.is_empty() {
                     *url = s.url.clone();
                 }
                 *title = s.title.clone();
                 *scroll = s.scroll;
+                commits.append(&mut s.commits);
             }
         }
         pub fn render(&mut self, width: u32, height: u32, full: bool) -> Option<Vec<u8>> {
@@ -810,9 +1020,13 @@ mod engine {
                                 }
                                 frame = Some(f);
                             }
-                            EmbedEvent::NavigationCommitted { url, status, .. } => {
-                                crate::plog!("committed {url} ({status})");
+                            EmbedEvent::NavigationCommitted {
+                                url, status, replace,
+                            } => {
+                                crate::plog!(
+                                    "committed {url} ({status}) replace={replace}");
                                 if let Ok(mut s) = shared.lock() {
+                                    s.commits.push((url.clone(), replace));
                                     s.url = url;
                                 }
                             }
@@ -857,11 +1071,18 @@ mod engine {
                 None => rx.recv_timeout(Duration::from_millis(10)),
             };
             match cmd {
-                Ok(Cmd::Navigate(url)) => {
-                    crate::plog!("engine navigate {url}");
+                Ok(Cmd::Navigate(url, traversal)) => {
+                    crate::plog!("engine navigate {url} traversal={traversal}");
                     compositor.reset_scroll();
                     publish_scroll!();
-                    EmbedView::navigate(&mut tab, &url);
+                    EmbedView::navigate_with(
+                        &mut tab,
+                        &url,
+                        NavigateOptions {
+                            traversal,
+                            ..Default::default()
+                        },
+                    );
                 }
                 Ok(Cmd::Resize(mut w, mut h)) => {
                     // Coalesce resizes already queued behind
@@ -1214,6 +1435,25 @@ mod jni_bridge {
         }
     }
     #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_goBack(
+        _env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jint {
+        pluto_android_go_back(handle)
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_goForward(
+        _env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jint {
+        pluto_android_go_forward(handle)
+    }
+    /// Bit 0 can-back, bit 1 can-forward (see History).
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_historyState(
+        _env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jint {
+        pluto_android_history_state(handle)
+    }
+    #[no_mangle]
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_resize(
         _env: JNIEnv, _class: JClass, handle: jlong, width: jint, height: jint,
     ) {
@@ -1363,6 +1603,9 @@ mod tests {
                 -1
             );
             pluto_android_key(h, 65);
+            assert_eq!(pluto_android_go_back(h), -1);
+            assert_eq!(pluto_android_go_forward(h), -1);
+            assert_eq!(pluto_android_history_state(h), 0);
             pluto_android_destroy(h); // must not panic / alias
             let mut out = [0u8; 16];
             assert_eq!(
@@ -1448,6 +1691,81 @@ mod tests {
         assert_eq!(pluto_android_frame_seq(h2), 0);
         pluto_android_destroy(h2);
         assert_eq!(pluto_android_frame_seq(h2), -1);
+    }
+
+    #[test]
+    fn history_push_replace_truncate_traverse() {
+        let mut h = History::default();
+        assert!(!h.can_back() && !h.can_forward());
+        h.commit("about:blank", false); // initial blank: no entry
+        assert!(!h.can_back());
+        h.commit("https://a.example/", false);
+        h.commit("https://a.example/", false); // reload: no dup
+        assert!(!h.can_back(), "one entry only");
+        h.commit("https://b.example/", false);
+        h.commit("https://c.example/", true); // replace b
+        assert!(h.can_back() && !h.can_forward());
+        // Back lands on a (b was replaced by c).
+        assert_eq!(h.back().as_deref(), Some("https://a.example/"));
+        // Pressing Back again pre-commit: nowhere further.
+        assert_eq!(h.back(), None);
+        assert!(h.can_forward(), "pending target can go forward");
+        h.commit("https://a.example/", false); // traversal lands
+        assert!(!h.can_back() && h.can_forward());
+        assert_eq!(h.forward().as_deref(), Some("https://c.example/"));
+        h.commit("https://c.example/", false);
+        assert!(h.can_back() && !h.can_forward());
+        // Back, then a fresh navigation truncates forward.
+        assert_eq!(h.back().as_deref(), Some("https://a.example/"));
+        h.commit("https://a.example/", false);
+        h.fresh_navigation();
+        h.commit("https://d.example/", false);
+        assert!(h.can_back() && !h.can_forward(), "c truncated");
+        assert_eq!(h.back().as_deref(), Some("https://a.example/"));
+        h.commit("https://a.example/", false);
+        assert_eq!(h.forward().as_deref(), Some("https://d.example/"));
+        // Traversal that redirects: landed URL replaces the
+        // target entry, forward tail stays reachable.
+        h.commit("https://d.example/", false);
+        assert_eq!(h.back().as_deref(), Some("https://a.example/"));
+        h.commit("https://a2.example/", false); // redirect
+        assert!(!h.can_back() && h.can_forward());
+        assert_eq!(h.forward().as_deref(), Some("https://d.example/"));
+        h.commit("https://d.example/", false);
+        assert_eq!(h.back().as_deref(), Some("https://a2.example/"));
+        // Cap: oldest entries drop, index stays on newest.
+        let mut h = History::default();
+        for i in 0..(History::MAX_ENTRIES + 5) {
+            h.commit(&format!("https://e.example/{i}"), false);
+        }
+        assert_eq!(h.entries.len(), History::MAX_ENTRIES);
+        assert_eq!(
+            h.back().as_deref(),
+            Some(format!("https://e.example/{}", History::MAX_ENTRIES + 3).as_str())
+        );
+    }
+
+    /// Skeleton build records history on navigate (no engine
+    /// commits), so the whole C history API is host-testable.
+    #[cfg(not(feature = "engine"))]
+    #[test]
+    fn history_c_api() {
+        let h = pluto_android_create(800, 600);
+        assert!(h >= 0);
+        assert_eq!(pluto_android_history_state(h), 0);
+        assert_eq!(pluto_android_go_back(h), -1);
+        for u in ["a.example", "https://b.example/"] {
+            let c = std::ffi::CString::new(u).unwrap();
+            assert_eq!(unsafe { pluto_android_navigate(h, c.as_ptr()) }, 0);
+        }
+        assert_eq!(pluto_android_history_state(h), 0b01, "can back");
+        assert_eq!(pluto_android_go_back(h), 0);
+        assert_eq!(pluto_android_history_state(h), 0b10, "can forward");
+        assert_eq!(pluto_android_go_back(h), -1, "at oldest");
+        assert_eq!(pluto_android_go_forward(h), 0);
+        assert_eq!(pluto_android_history_state(h), 0b01);
+        pluto_android_destroy(h);
+        assert_eq!(pluto_android_history_state(h), 0, "destroyed");
     }
 
     /// In-process engine proof: local HTTP page -> navigate ->

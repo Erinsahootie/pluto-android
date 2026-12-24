@@ -7,6 +7,13 @@ object PlutoNative {
     external fun create(width: Int, height: Int, dataDir: String): Long
     external fun destroy(handle: Long)
     external fun navigate(handle: Long, url: String): Int
+    /** Session-history traversal (host-owned in core, entries
+     *  recorded on commit). 0 = dispatched, -1 = nowhere to
+     *  go / bad handle. */
+    external fun goBack(handle: Long): Int
+    external fun goForward(handle: Long): Int
+    /** Bit 0 = can go back, bit 1 = can go forward. */
+    external fun historyState(handle: Long): Int
     external fun resize(handle: Long, width: Int, height: Int)
     external fun touch(handle: Long, action: Int, x: Float, y: Float)
     /** Finger-drag scroll: wheel delta (CSS px) at viewport
