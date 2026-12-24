@@ -24,6 +24,10 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -39,6 +43,10 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.graphics.graphicsLayer
@@ -55,6 +63,8 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 
 // Pluto palette (house theme).
 val PlutoBg = Color(0xFF2E2E2E)
@@ -62,6 +72,71 @@ val PlutoHover = Color(0xFF434343)
 val PlutoAccent = Color(0xFF3E88FF)
 val PlutoAccentSoft = Color(0xFFA1C0EB)
 val PlutoPurple = Color(0xFFCF7DFF)
+
+/**
+ * Fixed tab-strip arrow. Tap pages one tab; press-and-hold
+ * (past ~350ms) scrolls continuously until release or the
+ * end of the strip. Dimmed and inert at its end.
+ */
+@Composable
+private fun TabScrollArrow(
+    label: String,
+    description: String,
+    enabled: Boolean,
+    direction: Int,
+    scrollState: ScrollState,
+    stepPx: Int,
+    holdStepPx: Float,
+    onInteract: () -> Unit
+) {
+    var pressed by remember { mutableStateOf(false) }
+    Box(
+        Modifier.width(36.dp).height(44.dp)
+            .background(
+                if (pressed) PlutoHover else Color.Transparent,
+                RoundedCornerShape(8.dp))
+            .semantics {
+                role = Role.Button
+                contentDescription = description
+            }
+            .pointerInput(enabled, direction) {
+                if (!enabled) return@pointerInput
+                detectTapGestures(onPress = {
+                    pressed = true
+                    onInteract()
+                    val pageJob = coroutineScope.launch {
+                        scrollState.animateScrollTo(
+                            (scrollState.value +
+                                direction * stepPx)
+                                .coerceIn(0, scrollState.maxValue))
+                    }
+                    val released = withTimeoutOrNull(350L) {
+                        tryAwaitRelease()
+                    }
+                    if (released == null) {
+                        // Held: continuous scroll till release.
+                        pageJob.cancel()
+                        val holdJob = coroutineScope.launch {
+                            while (true) {
+                                val moved = scrollState.scrollBy(
+                                    direction * holdStepPx)
+                                if (moved == 0f) break
+                                delay(16L)
+                            }
+                        }
+                        tryAwaitRelease()
+                        holdJob.cancel()
+                    }
+                    pressed = false
+                })
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(label, fontSize = 24.sp,
+            color = if (enabled) Color.White
+            else Color.White.copy(alpha = 0.25f))
+    }
+}
 
 /**
  * Pinch-zoom transform over the rendered frame, plus the
@@ -236,6 +311,15 @@ class MainActivity : ComponentActivity() {
         var tabsInteractAt by remember {
             mutableLongStateOf(System.currentTimeMillis()) }
         var tabsHover by remember { mutableStateOf(false) }
+        // Tab strip horizontal scroll (touch drag / fling,
+        // no scrollbar drawn): fixed ‹ › arrows at both
+        // ends of the bar page it by one tab width.
+        val tabScrollState = rememberScrollState()
+        val tabScrollStepPx = with(LocalDensity.current) {
+            186.dp.roundToPx() }
+        val tabHoldStepPx = with(LocalDensity.current) {
+            8.dp.toPx() }
+        var tabCountSeen by remember { mutableIntStateOf(1) }
         fun showTabs(why: String) {
             if (!tabsVisible) Log.i(TAG, "tabs show ($why)")
             tabsVisible = true
@@ -255,6 +339,22 @@ class MainActivity : ComponentActivity() {
             if (tabsHover) return@LaunchedEffect
             delay(TABS_HIDE_MS)
             hideTabs("auto-hide")
+        }
+        // Dragging the tab strip counts as tab interaction:
+        // keep it up while scrolling (auto-hide restarts
+        // from the last scroll touch).
+        LaunchedEffect(tabScrollState.isScrollInProgress) {
+            if (tabScrollState.isScrollInProgress)
+                showTabs("tab scroll")
+        }
+        // A newly added tab lands at the far right; scroll
+        // it into view instead of leaving it off screen.
+        LaunchedEffect(tabs.size) {
+            if (tabs.size > tabCountSeen &&
+                activeTab == tabs.lastIndex)
+                tabScrollState.animateScrollTo(
+                    tabScrollState.maxValue)
+            tabCountSeen = tabs.size
         }
         // For the SurfaceView factory (top-edge swipe /
         // mouse hover at the content top reveal the tabs).
@@ -1249,7 +1349,7 @@ class MainActivity : ComponentActivity() {
             ) {
                 Row(Modifier.fillMaxWidth()
                     .background(PlutoBg.copy(alpha = 0.97f))
-                    .padding(8.dp)
+                    .padding(horizontal = 4.dp, vertical = 8.dp)
                     .pointerInput(Unit) {
                         awaitPointerEventScope {
                             while (true) {
@@ -1281,7 +1381,21 @@ class MainActivity : ComponentActivity() {
                                 if (totalY < -40f)
                                     hideTabs("tabs swipe up")
                             })
-                    }) {
+                    }, verticalAlignment =
+                        Alignment.CenterVertically) {
+                    // Fixed left arrow: pages the tab strip
+                    // back one tab; dimmed at the start.
+                    TabScrollArrow("‹", "Scroll tabs left",
+                        tabScrollState.canScrollBackward, -1,
+                        tabScrollState, tabScrollStepPx,
+                        tabHoldStepPx) { showTabs("tabs ‹") }
+                    // Touch-drag / fling horizontal scroll,
+                    // no scrollbar. + rides at the end of
+                    // the tabs; arrows and ▲ stay fixed.
+                    Row(Modifier.weight(1f)
+                        .horizontalScroll(tabScrollState),
+                        verticalAlignment =
+                            Alignment.CenterVertically) {
                     tabs.forEachIndexed { i, title ->
                         val active = i == activeTab
                         val tabColor =
@@ -1325,8 +1439,17 @@ class MainActivity : ComponentActivity() {
                     }) {
                         Text("+", color = PlutoPurple, fontSize = 22.sp)
                     }
-                    Spacer(Modifier.weight(1f))
-                    TextButton(onClick = { hideTabs("▲ tap") }) {
+                    }
+                    // Fixed right arrow: pages forward one
+                    // tab; dimmed at the end.
+                    TabScrollArrow("›", "Scroll tabs right",
+                        tabScrollState.canScrollForward, 1,
+                        tabScrollState, tabScrollStepPx,
+                        tabHoldStepPx) { showTabs("tabs ›") }
+                    TextButton(onClick = { hideTabs("▲ tap") },
+                        contentPadding = PaddingValues(0.dp),
+                        modifier = Modifier.width(40.dp)
+                            .height(44.dp)) {
                         Text("▲", color = Color.White, fontSize = 20.sp)
                     }
                 }
