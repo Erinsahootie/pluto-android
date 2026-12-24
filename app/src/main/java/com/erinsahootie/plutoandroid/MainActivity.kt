@@ -36,7 +36,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
@@ -149,7 +153,21 @@ class MainActivity : ComponentActivity() {
         handle = PlutoNative.create(1080, 2400, filesDir.absolutePath)
         Log.i(TAG, "create handle=$handle dataDir=${filesDir.absolutePath}")
         if (handle < 0) Log.e(TAG, "PlutoNative.create failed")
-        setContent { PlutoChrome() }
+        // Edge-to-edge + safeDrawing padding in the chrome:
+        // the tab strip can never slide under the status
+        // clock, whatever the theme/decor does.
+        androidx.activity.enableEdgeToEdge()
+        setContent {
+            // Cap font scale: at huge accessibility scales
+            // sp text blew the chrome up until tabs/address
+            // were unusable (Joel screenshot 2026-12-23).
+            // 1.3 keeps text large/readable, layout intact.
+            val d = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides
+                Density(d.density, d.fontScale.coerceAtMost(1.3f))) {
+                PlutoChrome()
+            }
+        }
     }
 
     override fun onDestroy() {
@@ -345,7 +363,7 @@ class MainActivity : ComponentActivity() {
             onDispose { handler.removeCallbacks(poll) }
         }
         Column(Modifier.fillMaxSize().background(PlutoBg)
-            .windowInsetsPadding(WindowInsets.systemBars)) {
+            .windowInsetsPadding(WindowInsets.safeDrawing)) {
             // URL bar. Always visible/accessible; the tab
             // strip auto-hides as an overlay below it (see
             // content Box). Tabs button: tap toggles, swipe
@@ -1211,7 +1229,8 @@ class MainActivity : ComponentActivity() {
                         color = PlutoAccent, trackColor = PlutoHover,
                         modifier = Modifier.fillMaxWidth().height(3.dp))
                     Text(status, color = Color.White, fontSize = 12.sp,
-                        maxLines = 1,
+                        maxLines = 1, softWrap = false,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.fillMaxWidth()
                             .padding(horizontal = 8.dp, vertical = 2.dp))
                 }
@@ -1265,19 +1284,39 @@ class MainActivity : ComponentActivity() {
                     }) {
                     tabs.forEachIndexed { i, title ->
                         val active = i == activeTab
+                        val tabColor =
+                            if (active) PlutoAccent else PlutoHover
                         Surface(
-                            color = if (active) PlutoAccent else PlutoHover,
+                            color = tabColor,
                             shape = RoundedCornerShape(8.dp),
                             modifier = Modifier.padding(end = 6.dp)
+                                .widthIn(max = 180.dp)
                                 .border(if (active) 3.dp else 0.dp, Color.White, RoundedCornerShape(8.dp))
                                 .clickable {
                                     activeTab = i
                                     showTabs("tab select")
                                 }
                         ) {
-                            Text((if (active) "▶ " else "") + title, color = Color.White,
-                                fontSize = 18.sp,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp))
+                            // Title: single line, capped width,
+                            // fades out at the right edge
+                            // (gradient to tab colour) with
+                            // ellipsis under it — a long title
+                            // can never widen/wrap the strip
+                            // or shove +/▲ off screen.
+                            Box {
+                                Text((if (active) "▶ " else "") + title,
+                                    color = Color.White,
+                                    fontSize = 16.sp,
+                                    maxLines = 1, softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(
+                                        start = 12.dp, end = 30.dp,
+                                        top = 8.dp, bottom = 8.dp))
+                                Box(Modifier.align(Alignment.CenterEnd)
+                                    .width(30.dp).fillMaxHeight()
+                                    .background(Brush.horizontalGradient(
+                                        listOf(Color.Transparent, tabColor))))
+                            }
                         }
                     }
                     TextButton(onClick = {
