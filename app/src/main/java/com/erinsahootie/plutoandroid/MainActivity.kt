@@ -503,6 +503,21 @@ class MainActivity : ComponentActivity() {
             } else status = if (back) "Nothing to go back to"
                 else "Nothing to go forward to"
         }
+        // Reload the page core is on (or retry the last
+        // failed typed navigation). Deliberately not
+        // go(url): the address field may hold unsubmitted
+        // text, and reloading must never navigate to it.
+        fun reload() {
+            zoomState.reset(); zoomUi = 1f
+            loading = true; loadFailed = false
+            status = "Reloading …"
+            val r = PlutoNative.reload(handle)
+            Log.i(TAG, "reload result=$r")
+            if (r != 0) {
+                loading = false
+                status = "Nothing to reload"
+            }
+        }
         // External VIEW link (cold or warm start): load it
         // in this tab/history. Cold start may also fire the
         // surfaceCreated initial navigate at the default
@@ -714,12 +729,37 @@ class MainActivity : ComponentActivity() {
                                 .padding(start = 12.dp)
                                 .onFocusChanged {
                                     urlFocused = it.isFocused })
-                        IconButton(
-                            onClick = { go(url); hideTabs("Go") },
-                            modifier = Modifier.size(36.dp)
-                        ) {
-                            Text("→", color = Color(0xFF9E9E9E),
-                                fontSize = 22.sp)
+                        // Trailing button swaps with focus:
+                        // typing shows Go (→), at rest it is
+                        // Reload (⟳) — the field already
+                        // shows the loaded URL then, so Go
+                        // would only re-navigate to it, and
+                        // the swap costs no address width.
+                        // Reload stays live while loading:
+                        // re-tapping restarts a stuck load.
+                        if (urlFocused) {
+                            IconButton(
+                                onClick = { go(url); hideTabs("Go") },
+                                modifier = Modifier.size(36.dp)
+                                    .semantics {
+                                        contentDescription = "Go"
+                                    }
+                            ) {
+                                Text("→", color = Color(0xFF9E9E9E),
+                                    fontSize = 22.sp)
+                            }
+                        } else {
+                            IconButton(
+                                onClick = { reload() },
+                                modifier = Modifier.size(36.dp)
+                                    .semantics {
+                                        contentDescription =
+                                            "Reload page"
+                                    }
+                            ) {
+                                Text("⟳", color = Color.White,
+                                    fontSize = 22.sp)
+                            }
                         }
                     }
                 }

@@ -12,6 +12,12 @@ object PlutoNative {
      *  go / bad handle. */
     external fun goBack(handle: Long): Int
     external fun goForward(handle: Long): Int
+    /** Reload the current page; after a failed typed
+     *  navigation this retries that URL (core tracks the
+     *  target, so unsubmitted address-bar text is never
+     *  reloaded). 0 = dispatched, -1 = nothing to reload /
+     *  no live engine / bad handle. */
+    external fun reload(handle: Long): Int
     /** Bit 0 = can go back, bit 1 = can go forward. */
     external fun historyState(handle: Long): Int
     /** 0 idle, 1 loading, 2 failed. Core-owned: set on

@@ -461,6 +461,19 @@ enum LoadEvent {
 
 pub struct Browser {
     url: String,
+    // What Reload re-dispatches. Tracked separately from
+    // `url`: poll() overwrites `url` with the last
+    // *committed* URL, so after a failed typed navigation
+    // `url` is still the previous page and reloading it
+    // would not retry the failure. A typed navigate sets
+    // this on dispatch (retry target even if the load
+    // fails); a commit overwrites it (redirects and link
+    // clicks reload where they landed, not where they
+    // aimed). A rejected scheme never touches it, and a
+    // history traversal only updates it via its commit,
+    // so Reload after a failed Back reloads the page the
+    // user is still on.
+    reload_url: String,
     // Read via JNI title() / engine poll; dead in the
     // non-engine skeleton build.
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
@@ -598,6 +611,7 @@ impl Browser {
         let (width, height) = (width.max(1), height.max(1));
         Self {
             url: "about:blank".into(),
+            reload_url: "about:blank".into(),
             title: String::new(),
             width,
             height,
@@ -647,7 +661,12 @@ impl Browser {
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     fn apply_load_event(&mut self, event: LoadEvent) {
         match event {
-            LoadEvent::Commit(url, replace) => self.history.commit(&url, replace),
+            LoadEvent::Commit(url, replace) => {
+                if !url.is_empty() {
+                    self.reload_url = url.clone();
+                }
+                self.history.commit(&url, replace)
+            }
             // Failed traversal: stay on the current entry.
             LoadEvent::Failed(url) => {
                 self.history.cancel_traversal_if(&url);
@@ -671,6 +690,15 @@ impl Browser {
         };
         plog!("navigate handle-url={url}");
         self.url = url.clone();
+        // Retry target from dispatch, so Reload after a
+        // failed load retries this URL (see reload_url).
+        // Clearing the old failure here too: the engine
+        // path re-clears via set_loading/set_load_error,
+        // but the skeleton build had no such write and a
+        // rejected scheme's error stuck across later good
+        // navigations in host tests.
+        self.reload_url = url.clone();
+        self.load_error.clear();
         // History entry lands on commit (engine build), so
         // redirects/link clicks record the final URL. The
         // skeleton build has no commits: record here so the
@@ -704,6 +732,25 @@ impl Browser {
         {
             true
         }
+    }
+    /// Reload the current page (or retry the last failed
+    /// typed navigation — see `reload_url`). Polls first
+    /// so a commit that landed since the shell's last poll
+    /// (redirect, link click) is the target, not the stale
+    /// pre-commit URL. Goes through `navigate`, so history
+    /// dedups the same-URL commit (no duplicate entry,
+    /// forward tail kept) and a pending traversal is
+    /// superseded. False when there is nothing to reload
+    /// or no live engine took the dispatch.
+    fn reload(&mut self) -> bool {
+        self.poll();
+        let target = self.reload_url.clone();
+        if target.is_empty() {
+            self.set_load_error("Nothing to reload yet".into());
+            return false;
+        }
+        plog!("reload url={target}");
+        self.navigate(&target)
     }
     fn resize(&mut self, width: i32, height: i32) {
         // Viewport is CSS px (surface / density from Kotlin);
@@ -784,7 +831,10 @@ impl Browser {
         #[cfg(not(feature = "engine"))]
         {
             // Skeleton: no commit will arrive, land it now.
+            // Reload target moves with the landed traversal,
+            // as the engine commit event does there.
             self.history.commit(&url, false);
+            self.reload_url = url;
             true
         }
     }
@@ -944,6 +994,17 @@ pub extern "C" fn pluto_android_go_forward(handle: i64) -> i32 {
 
 fn go_history(handle: i64, back: bool) -> i32 {
     match with_browser(handle, |b| b.go_history(back)) {
+        Some(true) => 0,
+        _ => -1,
+    }
+}
+
+/// Reload the current page / retry the last failed typed
+/// navigation: 0 = dispatched, -1 = nothing to reload,
+/// no live engine, or bad handle.
+#[no_mangle]
+pub extern "C" fn pluto_android_reload(handle: i64) -> i32 {
+    match with_browser(handle, |b| b.reload()) {
         Some(true) => 0,
         _ => -1,
     }
@@ -1851,6 +1912,12 @@ mod jni_bridge {
     ) -> jint {
         pluto_android_go_forward(handle)
     }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_reload(
+        _env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jint {
+        pluto_android_reload(handle)
+    }
     /// Bit 0 can-back, bit 1 can-forward (see History).
     #[no_mangle]
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_historyState(
@@ -2112,6 +2179,68 @@ mod tests {
     }
 
     #[test]
+    fn reload_retries_typed_and_dedups_history() {
+        let h = pluto_android_create(800, 600);
+        assert!(h >= 0);
+        let nav = |u: &str| {
+            let c = std::ffi::CString::new(u).unwrap();
+            unsafe { pluto_android_navigate(h, c.as_ptr()) }
+        };
+        let url = || with_browser(h, |b| b.url.clone()).unwrap();
+        // Fresh browser: reload is the initial blank page,
+        // dispatched, not an error.
+        assert_eq!(pluto_android_reload(h), 0);
+        assert_eq!(url(), "about:blank");
+        assert_eq!(nav("a.example"), 0);
+        assert_eq!(nav("b.example"), 0);
+        // Reload re-dispatches the current page without a
+        // duplicate history entry: Back still lands on a.
+        assert_eq!(pluto_android_reload(h), 0);
+        assert_eq!(url(), "https://b.example");
+        assert_eq!(pluto_android_go_back(h), 0);
+        assert_eq!(url(), "https://a.example");
+        // Reload at a mid-history entry keeps the forward
+        // tail (same-URL commit dedups, no truncate).
+        assert_eq!(pluto_android_reload(h), 0);
+        assert_eq!(pluto_android_history_state(h), 0b10);
+        assert_eq!(pluto_android_go_forward(h), 0);
+        assert_eq!(url(), "https://b.example");
+        // A commit (redirect / link click) moves the reload
+        // target to where the load landed.
+        with_browser(h, |b| {
+            b.apply_load_event(LoadEvent::Commit(
+                "https://c.example/landed".into(),
+                false,
+            ))
+        });
+        assert_eq!(pluto_android_reload(h), 0);
+        assert_eq!(url(), "https://c.example/landed");
+        // A failed typed navigation is the retry target,
+        // even though it never committed: simulate the
+        // engine failure event after dispatch. (Skeleton
+        // navigate commits at dispatch; the target rule is
+        // what is under test, not the commit timing.)
+        assert_eq!(nav("d.example"), 0);
+        with_browser(h, |b| {
+            b.apply_load_event(LoadEvent::Failed(
+                "https://d.example".into(),
+            ))
+        });
+        assert_eq!(pluto_android_reload(h), 0);
+        assert_eq!(url(), "https://d.example");
+        // A rejected scheme must not become the target:
+        // reload still goes to the last real page and the
+        // rejection error clears on the good dispatch.
+        assert_eq!(nav("javascript:alert(1)"), -1);
+        assert_eq!(pluto_android_load_state(h), 2);
+        assert_eq!(pluto_android_reload(h), 0);
+        assert_eq!(url(), "https://d.example");
+        assert_eq!(pluto_android_load_state(h), 0);
+        pluto_android_destroy(h);
+        assert_eq!(pluto_android_reload(h), -1, "destroyed handle");
+    }
+
+    #[test]
     fn lifecycle() {
         let h = pluto_android_create(800, 600);
         assert!(h >= 0);
@@ -2140,6 +2269,7 @@ mod tests {
             pluto_android_key(h, 65);
             assert_eq!(pluto_android_go_back(h), -1);
             assert_eq!(pluto_android_go_forward(h), -1);
+            assert_eq!(pluto_android_reload(h), -1);
             assert_eq!(pluto_android_history_state(h), 0);
             pluto_android_destroy(h); // must not panic / alias
             let mut out = [0u8; 16];
