@@ -88,6 +88,18 @@ fn url_scheme(url: &str) -> Option<String> {
     if !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
+    // Empty port on a host-shaped candidate (`example.com:`,
+    // `localhost:/path`) is a bare host with the port left
+    // blank, not the unknown scheme `example.com`. A
+    // single-label candidate stays a scheme, so
+    // `javascript:` / `data:` are still rejected below, and
+    // `example.com://…` stays scheme-shaped too.
+    if port_part.is_empty()
+        && !rest.starts_with("//")
+        && (candidate.contains('.') || candidate.eq_ignore_ascii_case("localhost"))
+    {
+        return None;
+    }
     Some(candidate.to_ascii_lowercase())
 }
 
@@ -104,6 +116,92 @@ fn is_search_query(input: &str) -> bool {
     !input.contains(':') && !input.contains('.') && !input.eq_ignore_ascii_case("localhost")
 }
 
+/// Validate the authority (`[userinfo@]host[:port]`) of an
+/// http(s) URL and return it with an empty port's colon
+/// dropped (`example.com:` -> `example.com`, as browsers
+/// parse it). Everything else is preserved byte-for-byte —
+/// host case, userinfo, IDN — for the engine's URL parser.
+/// `Err` is the user-visible reason: a missing host, a
+/// whitespace/control character in the host, an
+/// unterminated/unbracketed IPv6 literal, or a port that
+/// is not a number in 0..=65535 used to reach the engine
+/// and fail there with no explanation on the status line.
+/// The authority is never echoed into the error (it may
+/// carry a password); the port alone is safe to name.
+fn checked_authority(authority: &str) -> Result<String, String> {
+    if authority.is_empty() {
+        return Err("Pluto cannot open that URL — it has no host".into());
+    }
+    if authority.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Pluto cannot open that URL — invalid host".into());
+    }
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let check_port = |port: &str| -> Result<(), String> {
+        if port.bytes().all(|b| b.is_ascii_digit())
+            && port.parse::<u32>().is_ok_and(|p| p <= 65535)
+        {
+            Ok(())
+        } else {
+            Err(format!(
+                "Pluto cannot open that URL — invalid port \"{port}\" (ports are 0-65535)"
+            ))
+        }
+    };
+    if let Some(rest) = hostport.strip_prefix('[') {
+        // IPv6 literal: `[::1]`, `[::1]:8080`, `[::1]:`.
+        let Some((inside, after)) = rest.split_once(']') else {
+            return Err(
+                "Pluto cannot open that URL — invalid host (unterminated [IPv6] literal)"
+                    .into(),
+            );
+        };
+        if inside.is_empty() {
+            return Err("Pluto cannot open that URL — it has no host".into());
+        }
+        return match after {
+            "" => Ok(authority.to_string()),
+            ":" => Ok(authority[..authority.len() - 1].to_string()),
+            _ => match after.strip_prefix(':') {
+                Some(port) => check_port(port).map(|()| authority.to_string()),
+                None => Err("Pluto cannot open that URL — invalid host".into()),
+            },
+        };
+    }
+    if hostport.contains(['[', ']']) {
+        return Err("Pluto cannot open that URL — invalid host".into());
+    }
+    match hostport.matches(':').count() {
+        0 => Ok(authority.to_string()),
+        1 => {
+            let (host, port) = hostport.split_once(':').unwrap();
+            if host.is_empty() {
+                Err("Pluto cannot open that URL — it has no host".into())
+            } else if port.is_empty() {
+                Ok(authority[..authority.len() - 1].to_string())
+            } else {
+                check_port(port).map(|()| authority.to_string())
+            }
+        }
+        // `::1` typed bare: colons can only be an IPv6
+        // literal here, and that needs brackets in a URL.
+        _ => Err(
+            "Pluto cannot open that URL — invalid host (wrap an IPv6 address in [brackets])"
+                .into(),
+        ),
+    }
+}
+
+/// `scheme://` + `rest` (already past any slashes), with
+/// the authority checked and the path/query/fragment tail
+/// preserved exactly as typed.
+fn canonical_http(scheme: &str, rest: &str) -> Result<String, String> {
+    let end = rest
+        .find(['/', '\\', '?', '#'])
+        .unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    Ok(format!("{scheme}://{}{tail}", checked_authority(authority)?))
+}
+
 /// What the shell typed -> what the engine loads, desktop
 /// parity: bare host gets https://, a query goes to the
 /// default search provider (DuckDuckGo, form-encoded), and
@@ -111,6 +209,12 @@ fn is_search_query(input: &str) -> bool {
 /// else (`javascript:`, `data:`, `file:`, …) is rejected
 /// here instead of reaching the fetch layer. `Err` carries
 /// the user-visible reason for the shell status line.
+/// Android input is often pasted or a VIEW payload, so
+/// unambiguous slash damage is repaired the way browsers
+/// parse special schemes (`https:host`, `https:///host`,
+/// `///host`, backslash runs) and the scheme is
+/// lowercased; a malformed authority is rejected here
+/// with the reason instead of failing opaquely in-engine.
 fn normalize_url(input: &str) -> Result<String, String> {
     let url = input.trim();
     if url.is_empty() {
@@ -120,14 +224,17 @@ fn normalize_url(input: &str) -> Result<String, String> {
     // payload): an https host. Without this it fell through
     // to the bare-host branch as `https:////host`, and a
     // single-label host (`//localhost`) read as a search
-    // query. Whitespace still means a query, as below.
-    if let Some(rest) = url.strip_prefix("//") {
-        if !rest.is_empty()
-            && !rest.starts_with('/')
-            && !rest.contains(char::is_whitespace)
-        {
-            return Ok(format!("https://{rest}"));
-        }
+    // query. Any run of 2+ slashes/backslashes collapses
+    // (`///host` used to become `https://///host`); a run
+    // with nothing after it has no host and errors instead
+    // of searching for `//`. Whitespace still means a
+    // query, as below.
+    let slash_run = url
+        .bytes()
+        .take_while(|b| matches!(b, b'/' | b'\\'))
+        .count();
+    if slash_run >= 2 && !url.contains(char::is_whitespace) {
+        return canonical_http("https", &url[slash_run..]);
     }
     if is_search_query(url) {
         // application/x-www-form-urlencoded byte set, same
@@ -145,12 +252,37 @@ fn normalize_url(input: &str) -> Result<String, String> {
         return Ok(format!("https://duckduckgo.com/?q={encoded}"));
     }
     match url_scheme(url).as_deref() {
-        None => Ok(format!("https://{url}")),
-        Some("http") | Some("https") => Ok(url.to_string()),
+        None => canonical_http("https", url),
+        Some(scheme @ ("http" | "https")) => {
+            // Repair the slash run after the scheme the way
+            // browsers parse special schemes: `https:host`,
+            // `https:/host`, `https:///host` and backslash
+            // runs all mean `https://host`. These used to
+            // pass through verbatim and fail in the engine.
+            let rest = url.split_once(':').map(|(_, r)| r).unwrap_or("");
+            canonical_http(scheme, rest.trim_start_matches(['/', '\\']))
+        }
         Some("about") if url.eq_ignore_ascii_case("about:blank") => Ok("about:blank".into()),
-        Some(scheme) => Err(format!(
-            "Pluto cannot open {scheme}: URLs — only http:, https:, and about:blank are allowed"
-        )),
+        Some(scheme) => {
+            // `example.com:abc` / `localhost:abc` read as a
+            // scheme above, but in the address bar that is a
+            // host with a mistyped port — say so instead of
+            // claiming `example.com:` is a URL scheme.
+            let (candidate, rest) = url.split_once(':').unwrap();
+            let port = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if (candidate.contains('.') || candidate.eq_ignore_ascii_case("localhost"))
+                && !port.is_empty()
+                && !rest.starts_with("//")
+            {
+                Err(format!(
+                    "Pluto cannot open that URL — invalid port \"{port}\" (ports are 0-65535)"
+                ))
+            } else {
+                Err(format!(
+                    "Pluto cannot open {scheme}: URLs — only http:, https:, and about:blank are allowed"
+                ))
+            }
+        }
     }
 }
 
@@ -1895,6 +2027,65 @@ mod tests {
             "ftp://example.com/",
             "about:config",
         ] {
+            assert!(normalize_url(bad).is_err(), "reject {bad}");
+        }
+    }
+
+    #[test]
+    fn normalize_url_repairs_slashes_and_rejects_bad_authority() {
+        let ok = |s: &str| normalize_url(s).unwrap();
+        // Slash damage after a special scheme / leading a
+        // protocol-relative paste is repaired, not passed
+        // to the engine to fail on.
+        assert_eq!(ok("https:example.com/path"), "https://example.com/path");
+        assert_eq!(ok("https:/example.com"), "https://example.com");
+        assert_eq!(ok("https:///example.com"), "https://example.com");
+        assert_eq!(ok("https:\\\\example.com"), "https://example.com");
+        assert_eq!(ok("///example.com/path"), "https://example.com/path");
+        assert_eq!(ok("\\\\example.com"), "https://example.com");
+        // Scheme lowercased; host/path case preserved.
+        assert_eq!(
+            ok("HTTPS://EXAMPLE.COM/Path"),
+            "https://EXAMPLE.COM/Path"
+        );
+        // Empty port is a host, not an unknown scheme, and
+        // the dangling colon is dropped.
+        assert_eq!(ok("example.com:"), "https://example.com");
+        assert_eq!(ok("localhost:/x"), "https://localhost/x");
+        assert_eq!(ok("https://example.com:/x"), "https://example.com/x");
+        // Userinfo and bracketed IPv6 keep working.
+        assert_eq!(
+            ok("https://user:pass@example.com:8443/"),
+            "https://user:pass@example.com:8443/"
+        );
+        assert_eq!(ok("[::1]:8080/x"), "https://[::1]:8080/x");
+        assert_eq!(ok("https://[::1]/"), "https://[::1]/");
+        // Malformed authority: rejected here with a reason
+        // instead of an opaque engine load failure.
+        for (bad, why) in [
+            ("https://", "no host"),
+            ("https:", "no host"),
+            ("https:?q=1", "no host"),
+            ("//", "no host"),
+            ("https://:8080/", "no host"),
+            (":8080", "no host"),
+            ("example.com:abc", "invalid port"),
+            ("localhost:abc/x", "invalid port"),
+            ("example.com:99999", "invalid port"),
+            ("https://example.com:99999/", "invalid port"),
+            ("https://user:pass@example.com:abc/", "invalid port"),
+            ("https://exa mple.com/", "invalid host"),
+            ("::1", "invalid host"),
+            ("[::1", "invalid host"),
+            ("https://[::1]x/", "invalid host"),
+        ] {
+            let err = normalize_url(bad).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+            assert!(!err.contains("pass"), "no credential echo: {err}");
+        }
+        // The empty-port host rule must not resurrect
+        // rejected schemes or scheme-shaped dotted input.
+        for bad in ["javascript:", "data:", "example.com://x"] {
             assert!(normalize_url(bad).is_err(), "reject {bad}");
         }
     }
