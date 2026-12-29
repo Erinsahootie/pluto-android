@@ -63,28 +63,94 @@ fn install_panic_log_hook() {
     });
 }
 
-/// What the shell typed -> what the engine loads. A bare
-/// host (`google.com`) has no scheme and CommitNavigation
-/// cannot load it; browsers prepend https://. Explicit
-/// schemes (https:, about:, data:, file:, …) pass through.
-fn normalize_url(input: &str) -> String {
+/// The scheme of `url` (lowercased), if it has one — mirror
+/// of desktop Pluto's `url_scheme` (pluto-engine page.rs):
+/// valid scheme syntax before the first `:`, but a colon
+/// followed only by digits up to `/`/`?`/`#`/end is a port,
+/// so `localhost:8080` stays a bare host instead of reading
+/// as the unknown scheme `localhost` (the old Android check
+/// only exempted dotted hosts, so single-label host:port
+/// broke, and any explicit scheme passed through).
+fn url_scheme(url: &str) -> Option<String> {
+    let (candidate, rest) = url.split_once(':')?;
+    if candidate.is_empty()
+        || !candidate
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic())
+        || !candidate
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let port_part = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(candidate.to_ascii_lowercase())
+}
+
+/// Address-bar query vs host, desktop rule: no scheme, and
+/// either whitespace inside or a single word with no dot
+/// (`localhost` and `host:port` are hosts, not queries).
+fn is_search_query(input: &str) -> bool {
+    if input.is_empty() || url_scheme(input).is_some() {
+        return false;
+    }
+    if input.contains(char::is_whitespace) {
+        return true;
+    }
+    !input.contains(':') && !input.contains('.') && !input.eq_ignore_ascii_case("localhost")
+}
+
+/// What the shell typed -> what the engine loads, desktop
+/// parity: bare host gets https://, a query goes to the
+/// default search provider (DuckDuckGo, form-encoded), and
+/// only http:/https:/about:blank may navigate — anything
+/// else (`javascript:`, `data:`, `file:`, …) is rejected
+/// here instead of reaching the fetch layer. `Err` carries
+/// the user-visible reason for the shell status line.
+fn normalize_url(input: &str) -> Result<String, String> {
     let url = input.trim();
     if url.is_empty() {
-        return "about:blank".into();
+        return Ok("about:blank".into());
     }
-    let has_scheme = url.split(':').next().is_some_and(|s| {
-        s.len() > 1
-            && s.chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-            && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && url[s.len()..].starts_with(':')
-            // `example.com:8080` is host:port, not a scheme.
-            && !s.contains('.')
-    });
-    if has_scheme {
-        url.to_string()
-    } else {
-        format!("https://{url}")
+    // Protocol-relative (`//host/path`, pasted link or VIEW
+    // payload): an https host. Without this it fell through
+    // to the bare-host branch as `https:////host`, and a
+    // single-label host (`//localhost`) read as a search
+    // query. Whitespace still means a query, as below.
+    if let Some(rest) = url.strip_prefix("//") {
+        if !rest.is_empty()
+            && !rest.starts_with('/')
+            && !rest.contains(char::is_whitespace)
+        {
+            return Ok(format!("https://{rest}"));
+        }
+    }
+    if is_search_query(url) {
+        // application/x-www-form-urlencoded byte set, same
+        // as desktop's form_urlencoded::byte_serialize.
+        let mut encoded = String::new();
+        for b in url.bytes() {
+            match b {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'*' | b'-' | b'.' | b'_' => {
+                    encoded.push(b as char)
+                }
+                b' ' => encoded.push('+'),
+                _ => encoded.push_str(&format!("%{b:02X}")),
+            }
+        }
+        return Ok(format!("https://duckduckgo.com/?q={encoded}"));
+    }
+    match url_scheme(url).as_deref() {
+        None => Ok(format!("https://{url}")),
+        Some("http") | Some("https") => Ok(url.to_string()),
+        Some("about") if url.eq_ignore_ascii_case("about:blank") => Ok("about:blank".into()),
+        Some(scheme) => Err(format!(
+            "Pluto cannot open {scheme}: URLs — only http:, https:, and about:blank are allowed"
+        )),
     }
 }
 
@@ -129,10 +195,52 @@ impl History {
     fn cancel_traversal(&mut self) {
         self.pending = None;
     }
+    /// A traversal load failed: unstick `pending`, or the
+    /// next commit (a link click on the page the user never
+    /// left) would be read as the traversal landing and
+    /// overwrite the pending entry, keeping a forward tail
+    /// that should have been truncated. Only cancel when
+    /// the failed URL is still the pending target — the
+    /// user may already have pressed Back again, stepping
+    /// to an older entry whose load is still in flight.
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    fn cancel_traversal_if(&mut self, url: &str) -> bool {
+        let hit = self
+            .pending
+            .and_then(|p| self.entries.get(p))
+            .map(String::as_str)
+            == Some(url);
+        if hit {
+            self.pending = None;
+        }
+        hit
+    }
     fn commit(&mut self, url: &str, replace: bool) {
-        // The tab's initial blank page is not an entry, or
-        // Back from the first real page would land on it.
-        if url.is_empty() || url == "about:blank" {
+        if url.is_empty() {
+            self.pending = None;
+            return;
+        }
+        // ...unless the pending traversal target IS the blank
+        // entry: that commit is the traversal landing.
+        let pending_is_blank = self
+            .pending
+            .and_then(|p| self.entries.get(p))
+            .map(String::as_str)
+            == Some("about:blank");
+        if url == "about:blank"
+            && (self.entries.is_empty() || (self.pending.is_some() && !pending_is_blank))
+        {
+            // The tab's initial blank page is not an entry, or
+            // Back from the first real page would land on it.
+            // A blank commit while a traversal is pending means
+            // that traversal landed on / was superseded by a
+            // blank page: cancel the pending step instead of
+            // leaving `effective()` stuck on a phantom position.
+            // An explicit blank after real pages (typed, link,
+            // location.replace) is a real entry, as on desktop:
+            // it falls through to the push/replace/dedup below,
+            // or Back from blank would skip the page before it.
+            self.pending = None;
             return;
         }
         if let Some(p) = self.pending.take() {
@@ -207,6 +315,18 @@ pub struct ScrollState {
     pub viewport_h: f32,
 }
 
+/// Load outcomes drained from the engine thread, in arrival
+/// order: a commit and a failure in the same poll window must
+/// apply in the order they happened (fail-then-link-click
+/// truncates forward; commit-then-fail must not cancel a
+/// traversal that already landed).
+#[cfg_attr(not(feature = "engine"), allow(dead_code))]
+enum LoadEvent {
+    Commit(String, bool),
+    Failed(String),
+    Crashed,
+}
+
 pub struct Browser {
     url: String,
     // Read via JNI title() / engine poll; dead in the
@@ -217,6 +337,12 @@ pub struct Browser {
     height: i32,
     scroll: ScrollState,
     history: History,
+    // Core-owned load state for the shell loading bar:
+    // true from navigate/progress until commit/failure.
+    // (Shell used to clear on title change, so a load
+    // landing on the same title spun the bar forever.)
+    loading: bool,
+    load_error: String,
     frame_seq: Arc<AtomicU64>,
     #[cfg(feature = "engine")]
     engine: Option<engine::Engine>,
@@ -334,17 +460,23 @@ impl Browser {
     fn new(width: i32, height: i32, frame_seq: Arc<AtomicU64>, data_dir: &str) -> Self {
         #[cfg(not(feature = "engine"))]
         let _ = data_dir;
+        // Clamp like the engine config (max(1)): a zero or
+        // negative surface size must not leave a 0 viewport
+        // the scrollbar math divides by.
+        let (width, height) = (width.max(1), height.max(1));
         Self {
             url: "about:blank".into(),
             title: String::new(),
             width,
             height,
             scroll: ScrollState {
-                viewport_w: width.max(0) as f32,
-                viewport_h: height.max(0) as f32,
+                viewport_w: width as f32,
+                viewport_h: height as f32,
                 ..Default::default()
             },
             history: History::default(),
+            loading: false,
+            load_error: String::new(),
             #[cfg(feature = "engine")]
             engine: engine::Engine::new(width, height, frame_seq.clone(), data_dir),
             frame_seq,
@@ -353,10 +485,58 @@ impl Browser {
     fn frame_seq(&self) -> u64 {
         self.frame_seq.load(Ordering::Acquire)
     }
+    /// Record a load failure the engine thread did not
+    /// produce (rejected scheme, dead engine). In the
+    /// engine build this must write through to the shared
+    /// state: `poll()` overwrites `loading`/`load_error`
+    /// from there on every call, so a Browser-local error
+    /// was clobbered before Kotlin's next poll could read
+    /// it — rejected schemes failed silently on device.
+    fn set_load_error(&mut self, reason: String) {
+        self.loading = false;
+        #[cfg(feature = "engine")]
+        if let Some(e) = &mut self.engine {
+            e.note_load_state(false, &reason);
+        }
+        self.load_error = reason;
+    }
+    /// Mirror of `set_load_error` for dispatch success:
+    /// without the write-through, a poll landing before the
+    /// engine thread handles the Navigate command reads the
+    /// previous load's stale error/loading from shared.
+    #[cfg(feature = "engine")]
+    fn set_loading(&mut self) {
+        self.loading = true;
+        self.load_error.clear();
+        if let Some(e) = &mut self.engine {
+            e.note_load_state(true, "");
+        }
+    }
+    #[cfg_attr(not(feature = "engine"), allow(dead_code))]
+    fn apply_load_event(&mut self, event: LoadEvent) {
+        match event {
+            LoadEvent::Commit(url, replace) => self.history.commit(&url, replace),
+            // Failed traversal: stay on the current entry.
+            LoadEvent::Failed(url) => {
+                self.history.cancel_traversal_if(&url);
+            }
+            // Renderer died: nothing will commit, unstick.
+            LoadEvent::Crashed => self.history.cancel_traversal(),
+        }
+    }
     /// False when there is no live engine to take the
     /// navigation — the shell must see that, not a fake 0.
     fn navigate(&mut self, url: &str) -> bool {
-        let url = normalize_url(url);
+        let url = match normalize_url(url) {
+            Ok(url) => url,
+            Err(reason) => {
+                // Rejected scheme: surface it, keep the
+                // current page/history untouched.
+                plog!("navigate rejected: {reason}");
+                self.set_load_error(reason);
+                return false;
+            }
+        };
         plog!("navigate handle-url={url}");
         self.url = url.clone();
         // History entry lands on commit (engine build), so
@@ -368,13 +548,25 @@ impl Browser {
         self.history.commit(&url, false);
         #[cfg(feature = "engine")]
         {
-            match &mut self.engine {
+            let ok = match &mut self.engine {
                 Some(e) => e.navigate(&url),
                 None => {
                     plog!("navigate failed: no engine");
                     false
                 }
+            };
+            if ok {
+                self.set_loading();
+            } else {
+                // Dispatch failed (no/dead engine): report
+                // failed, not idle — the shell otherwise
+                // shows "Loaded" for a page never requested.
+                self.set_load_error(
+                    "Pluto engine is not running — navigation was not dispatched"
+                        .into(),
+                );
             }
+            ok
         }
         #[cfg(not(feature = "engine"))]
         {
@@ -384,28 +576,38 @@ impl Browser {
     fn resize(&mut self, width: i32, height: i32) {
         // Viewport is CSS px (surface / density from Kotlin);
         // renderBitmap size is surface px, scale is the ratio.
+        let (width, height) = (width.max(1), height.max(1));
         plog!("resize viewport {width}x{height}");
         self.width = width;
         self.height = height;
+        // Keep the scrollbar viewport in step now, written
+        // through to shared or the next poll() would revert
+        // it to the pre-resize viewport until the engine
+        // thread handles the Resize command.
+        self.scroll.viewport_w = width as f32;
+        self.scroll.viewport_h = height as f32;
         #[cfg(feature = "engine")]
         if let Some(e) = &mut self.engine {
+            e.note_viewport(width, height);
             e.resize(width, height);
         }
     }
     fn poll(&mut self) {
         #[cfg(feature = "engine")]
         {
-            let mut commits = Vec::new();
+            let mut events = Vec::new();
             if let Some(e) = &mut self.engine {
                 e.poll(
                     &mut self.url,
                     &mut self.title,
                     &mut self.scroll,
-                    &mut commits,
+                    &mut events,
+                    &mut self.loading,
+                    &mut self.load_error,
                 );
             }
-            for (url, replace) in commits {
-                self.history.commit(&url, replace);
+            for event in events {
+                self.apply_load_event(event);
             }
         }
         #[cfg(not(feature = "engine"))]
@@ -438,6 +640,12 @@ impl Browser {
             };
             if !ok {
                 self.history.cancel_traversal();
+                self.set_load_error(
+                    "Pluto engine is not running — history traversal was not dispatched"
+                        .into(),
+                );
+            } else {
+                self.set_loading();
             }
             ok
         }
@@ -453,6 +661,13 @@ impl Browser {
         self.poll();
         (self.history.can_back() as i32)
             | ((self.history.can_forward() as i32) << 1)
+    }
+    /// 0 idle, 1 loading, 2 failed (see load_error).
+    fn load_state(&mut self) -> i32 {
+        self.poll();
+        if self.loading { 1 }
+        else if !self.load_error.is_empty() { 2 }
+        else { 0 }
     }
     fn render_rgba(&mut self, width: u32, height: u32) -> Option<Vec<u8>> {
         self.render(width, height, true)
@@ -607,6 +822,12 @@ fn go_history(handle: i64, back: bool) -> i32 {
 #[no_mangle]
 pub extern "C" fn pluto_android_history_state(handle: i64) -> i32 {
     with_browser(handle, |b| b.history_state()).unwrap_or(0)
+}
+
+/// Load state: 0 idle, 1 loading, 2 failed; 0 bad handle.
+#[no_mangle]
+pub extern "C" fn pluto_android_load_state(handle: i64) -> i32 {
+    with_browser(handle, |b| b.load_state()).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -765,9 +986,11 @@ mod engine {
         pub url: String,
         pub title: String,
         pub scroll: crate::ScrollState,
-        // Committed navigations (url, replace) not yet drained
-        // into the Browser's session history by poll().
-        pub commits: Vec<(String, bool)>,
+        // Load outcomes not yet drained into the Browser's
+        // session history by poll(), in arrival order.
+        pub events: Vec<crate::LoadEvent>,
+        pub loading: bool,
+        pub load_error: String,
     }
 
     enum Cmd {
@@ -871,12 +1094,29 @@ mod engine {
         pub fn key(&mut self, codepoint: i32) {
             let _ = self.tx.send(Cmd::Key(codepoint));
         }
+        /// Write a Browser-side load state (rejected scheme,
+        /// dispatch success/failure) into shared, the single
+        /// source `poll` reads back — see Browser::set_load_error.
+        pub fn note_viewport(&mut self, width: i32, height: i32) {
+            if let Ok(mut s) = self.shared.lock() {
+                s.scroll.viewport_w = width as f32;
+                s.scroll.viewport_h = height as f32;
+            }
+        }
+        pub fn note_load_state(&mut self, loading: bool, error: &str) {
+            if let Ok(mut s) = self.shared.lock() {
+                s.loading = loading;
+                s.load_error = error.to_string();
+            }
+        }
         pub fn poll(
             &mut self,
             url: &mut String,
             title: &mut String,
             scroll: &mut crate::ScrollState,
-            commits: &mut Vec<(String, bool)>,
+            events: &mut Vec<crate::LoadEvent>,
+            loading: &mut bool,
+            load_error: &mut String,
         ) {
             if let Ok(mut s) = self.shared.lock() {
                 if !s.url.is_empty() {
@@ -884,7 +1124,9 @@ mod engine {
                 }
                 *title = s.title.clone();
                 *scroll = s.scroll;
-                commits.append(&mut s.commits);
+                events.append(&mut s.events);
+                *loading = s.loading;
+                *load_error = s.load_error.clone();
             }
         }
         pub fn render(&mut self, width: u32, height: u32, full: bool) -> Option<Vec<u8>> {
@@ -1025,8 +1267,11 @@ mod engine {
                                 crate::plog!(
                                     "committed {url} ({status}) replace={replace}");
                                 if let Ok(mut s) = shared.lock() {
-                                    s.commits.push((url.clone(), replace));
+                                    s.events.push(crate::LoadEvent::Commit(
+                                        url.clone(), replace));
                                     s.url = url;
+                                    s.loading = false;
+                                    s.load_error.clear();
                                 }
                             }
                             EmbedEvent::TitleChanged { title } => {
@@ -1035,11 +1280,36 @@ mod engine {
                                     s.title = title;
                                 }
                             }
+                            EmbedEvent::LoadProgress { received, total } => {
+                                // Page-initiated loads (link
+                                // clicks) have no Navigate cmd;
+                                // progress is their start signal.
+                                // A final received==total event
+                                // must not re-arm the bar after
+                                // the commit cleared it.
+                                if total.is_none_or(|t| received < t) {
+                                    if let Ok(mut s) = shared.lock() {
+                                        s.loading = true;
+                                    }
+                                }
+                            }
                             EmbedEvent::LoadFailed { url, reason } => {
                                 crate::plog!("load failed {url}: {reason}");
+                                if let Ok(mut s) = shared.lock() {
+                                    // Drain cancels a pending
+                                    // traversal to this URL.
+                                    s.events.push(crate::LoadEvent::Failed(url));
+                                    s.loading = false;
+                                    s.load_error = reason;
+                                }
                             }
                             EmbedEvent::Crashed { reason } => {
                                 crate::plog!("renderer crashed: {reason}");
+                                if let Ok(mut s) = shared.lock() {
+                                    s.events.push(crate::LoadEvent::Crashed);
+                                    s.loading = false;
+                                    s.load_error = reason;
+                                }
                             }
                             EmbedEvent::ScrollViewport { dx, dy } => {
                                 let before = compositor.scroll();
@@ -1074,6 +1344,10 @@ mod engine {
                     crate::plog!("engine navigate {url} traversal={traversal}");
                     compositor.reset_scroll();
                     publish_scroll!();
+                    if let Ok(mut s) = shared.lock() {
+                        s.loading = true;
+                        s.load_error.clear();
+                    }
                     EmbedView::navigate_with(
                         &mut tab,
                         &url,
@@ -1452,6 +1726,24 @@ mod jni_bridge {
     ) -> jint {
         pluto_android_history_state(handle)
     }
+    /// 0 idle, 1 loading, 2 failed (loadError has reason).
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_loadState(
+        _env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jint {
+        pluto_android_load_state(handle)
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_loadError(
+        env: JNIEnv, _class: JClass, handle: jlong,
+    ) -> jstring {
+        let err = with_browser(handle, |b| { b.poll(); b.load_error.clone() })
+            .unwrap_or_default();
+        match env.new_string(err) {
+            Ok(s) => s.into_raw(),
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
     #[no_mangle]
     pub extern "system" fn Java_com_erinsahootie_plutoandroid_PlutoNative_resize(
         _env: JNIEnv, _class: JClass, handle: jlong, width: jint, height: jint,
@@ -1566,13 +1858,66 @@ mod tests {
     use super::*;
     #[test]
     fn normalize_url_adds_scheme_to_bare_hosts() {
-        assert_eq!(normalize_url("google.com"), "https://google.com");
-        assert_eq!(normalize_url(" example.com/path "), "https://example.com/path");
-        assert_eq!(normalize_url("example.com:8080/x"), "https://example.com:8080/x");
-        assert_eq!(normalize_url("https://example.com"), "https://example.com");
-        assert_eq!(normalize_url("http://127.0.0.1:9/"), "http://127.0.0.1:9/");
-        assert_eq!(normalize_url("about:blank"), "about:blank");
-        assert_eq!(normalize_url(""), "about:blank");
+        let ok = |s: &str| normalize_url(s).unwrap();
+        assert_eq!(ok("google.com"), "https://google.com");
+        assert_eq!(ok(" example.com/path "), "https://example.com/path");
+        assert_eq!(ok("example.com:8080/x"), "https://example.com:8080/x");
+        // Single-label host:port is a host, not a scheme
+        // (regression: old check exempted only dotted hosts).
+        assert_eq!(ok("localhost:8080/x"), "https://localhost:8080/x");
+        assert_eq!(ok("localhost"), "https://localhost");
+        assert_eq!(ok("https://example.com"), "https://example.com");
+        assert_eq!(ok("http://127.0.0.1:9/"), "http://127.0.0.1:9/");
+        assert_eq!(ok("about:blank"), "about:blank");
+        assert_eq!(ok(""), "about:blank");
+        // Protocol-relative input (pasted link / VIEW intent
+        // payload): https host, not https:////host, and a
+        // single-label host is not a search query.
+        assert_eq!(ok("//example.com/path"), "https://example.com/path");
+        assert_eq!(ok("//localhost:8080/x"), "https://localhost:8080/x");
+        assert_eq!(ok("//localhost"), "https://localhost");
+        // Queries go to the desktop-default provider.
+        assert_eq!(
+            ok("rust browser"),
+            "https://duckduckgo.com/?q=rust+browser"
+        );
+        assert_eq!(ok("rust"), "https://duckduckgo.com/?q=rust");
+        assert_eq!(
+            ok("c++ & rust?"),
+            "https://duckduckgo.com/?q=c%2B%2B+%26+rust%3F"
+        );
+        // Non-http(s) schemes never reach the fetch layer.
+        for bad in [
+            "javascript:alert(1)",
+            "JAVASCRIPT:alert(1)",
+            "data:text/html,hi",
+            "file:///etc/passwd",
+            "ftp://example.com/",
+            "about:config",
+        ] {
+            assert!(normalize_url(bad).is_err(), "reject {bad}");
+        }
+    }
+
+    #[test]
+    fn navigate_rejected_scheme_keeps_page_and_reports() {
+        let h = pluto_android_create(800, 600);
+        assert!(h >= 0);
+        let good = std::ffi::CString::new("a.example").unwrap();
+        assert_eq!(unsafe { pluto_android_navigate(h, good.as_ptr()) }, 0);
+        let bad = std::ffi::CString::new("javascript:alert(1)").unwrap();
+        assert_eq!(unsafe { pluto_android_navigate(h, bad.as_ptr()) }, -1);
+        // Load state = failed with a reason, history intact,
+        // and repeated polls (Kotlin polls every 150ms) do
+        // not clobber the reason.
+        assert_eq!(pluto_android_load_state(h), 2);
+        assert_eq!(pluto_android_history_state(h), 0);
+        assert_eq!(pluto_android_load_state(h), 2);
+        let (url, err) = with_browser(h, |b| (b.url.clone(), b.load_error.clone()))
+            .unwrap();
+        assert_eq!(url, "https://a.example");
+        assert!(err.contains("javascript:"), "reason: {err}");
+        pluto_android_destroy(h);
     }
 
     #[test]
@@ -1765,6 +2110,122 @@ mod tests {
         assert_eq!(pluto_android_history_state(h), 0b01);
         pluto_android_destroy(h);
         assert_eq!(pluto_android_history_state(h), 0, "destroyed");
+    }
+
+    /// Explicit about:blank after real pages is a real
+    /// entry (desktop pushes it too): Back from blank lands
+    /// on the page before it, Forward returns to blank.
+    /// Only the initial blank (no entries yet) is skipped.
+    #[test]
+    fn history_explicit_blank_is_an_entry() {
+        let mut h = History::default();
+        h.commit("about:blank", false); // initial: no entry
+        assert!(h.entries.is_empty());
+        h.commit("https://a.example/", false);
+        h.commit("https://b.example/", false);
+        h.commit("about:blank", false);
+        assert_eq!(h.entries.len(), 3);
+        assert!(h.can_back() && !h.can_forward());
+        // Reloading blank does not duplicate it.
+        h.commit("about:blank", false);
+        assert_eq!(h.entries.len(), 3);
+        assert_eq!(h.back().as_deref(), Some("https://b.example/"));
+        h.commit("https://b.example/", false);
+        assert_eq!(h.forward().as_deref(), Some("about:blank"));
+        h.commit("about:blank", false);
+        assert!(h.can_back() && !h.can_forward(), "landed on blank");
+        // location.replace() to blank rewrites in place.
+        h.commit("https://c.example/", true);
+        assert_eq!(h.entries.len(), 3);
+        assert_eq!(h.back().as_deref(), Some("https://b.example/"));
+    }
+
+    #[test]
+    fn load_state_c_api() {
+        // Skeleton build commits synchronously: never stuck
+        // in loading, never failed, 0 after destroy.
+        let h = pluto_android_create(800, 600);
+        assert!(h >= 0);
+        assert_eq!(pluto_android_load_state(h), 0, "idle at start");
+        let c = std::ffi::CString::new("a.example").unwrap();
+        assert_eq!(unsafe { pluto_android_navigate(h, c.as_ptr()) }, 0);
+        assert_eq!(pluto_android_load_state(h), 0, "idle after navigate");
+        pluto_android_destroy(h);
+        assert_eq!(pluto_android_load_state(h), 0, "destroyed");
+    }
+
+    #[test]
+    fn history_failed_traversal_unsticks_pending() {
+        let mut h = History::default();
+        for u in ["https://a.example/", "https://b.example/", "https://c.example/"] {
+            h.commit(u, false);
+        }
+        // Back to b, load fails: still on c, no phantom
+        // position, and a link click from c truncates
+        // nothing / overwrites nothing.
+        assert_eq!(h.back().as_deref(), Some("https://b.example/"));
+        assert!(h.cancel_traversal_if("https://b.example/"));
+        assert!(h.can_back() && !h.can_forward(), "back on c");
+        h.commit("https://d.example/", false);
+        assert_eq!(h.back().as_deref(), Some("https://c.example/"));
+        h.commit("https://c.example/", false);
+        // Back twice pre-commit (c -> b -> a), then b's
+        // failure arrives late: it must not cancel the
+        // in-flight traversal to a.
+        assert_eq!(h.back().as_deref(), Some("https://b.example/"));
+        assert_eq!(h.back().as_deref(), Some("https://a.example/"));
+        assert!(!h.cancel_traversal_if("https://b.example/"));
+        h.commit("https://a.example/", false);
+        assert!(!h.can_back() && h.can_forward(), "landed on a");
+        // Blank commit mid-traversal cancels the pending
+        // step instead of sticking effective() on it.
+        assert_eq!(h.forward().as_deref(), Some("https://b.example/"));
+        h.commit("about:blank", false);
+        assert!(!h.can_back() && h.can_forward(), "still on a");
+    }
+
+    /// Arrival order in one poll window decides: fail-then-
+    /// commit is a fresh navigation (forward truncated),
+    /// commit-then-fail keeps the landed traversal.
+    #[cfg(not(feature = "engine"))]
+    #[test]
+    fn load_event_ordering() {
+        let mut b = Browser::new(800, 600, Arc::new(AtomicU64::new(0)), "");
+        for u in ["https://a.example/", "https://b.example/", "https://c.example/"] {
+            b.apply_load_event(LoadEvent::Commit(u.into(), false));
+        }
+        assert_eq!(b.history.back().as_deref(), Some("https://b.example/"));
+        b.apply_load_event(LoadEvent::Failed("https://b.example/".into()));
+        b.apply_load_event(LoadEvent::Commit("https://d.example/".into(), false));
+        assert!(b.history.can_back() && !b.history.can_forward());
+        assert_eq!(b.history.back().as_deref(), Some("https://c.example/"));
+        b.apply_load_event(LoadEvent::Commit("https://c.example/".into(), false));
+        // Traversal lands, then a failure for the same URL:
+        // index stays on the landed entry.
+        assert_eq!(b.history.back().as_deref(), Some("https://b.example/"));
+        b.apply_load_event(LoadEvent::Commit("https://b.example/".into(), false));
+        b.apply_load_event(LoadEvent::Failed("https://b.example/".into()));
+        assert!(b.history.can_back() && b.history.can_forward(), "on b");
+        // Crash unsticks a pending traversal.
+        assert_eq!(b.history.back().as_deref(), Some("https://a.example/"));
+        b.apply_load_event(LoadEvent::Crashed);
+        assert!(b.history.can_back() && b.history.can_forward(), "still on b");
+    }
+
+    #[test]
+    fn resize_clamps_and_syncs_scroll_viewport() {
+        let h = pluto_android_create(-5, 0);
+        assert!(h >= 0);
+        let mut st = [0f32; 6];
+        assert_eq!(unsafe { pluto_android_scroll_state(h, st.as_mut_ptr(), 6) }, 6);
+        assert_eq!((st[4], st[5]), (1.0, 1.0), "create clamps viewport");
+        pluto_android_resize(h, 412, 915);
+        assert_eq!(unsafe { pluto_android_scroll_state(h, st.as_mut_ptr(), 6) }, 6);
+        assert_eq!((st[4], st[5]), (412.0, 915.0), "resize syncs viewport");
+        pluto_android_resize(h, 0, -1);
+        assert_eq!(unsafe { pluto_android_scroll_state(h, st.as_mut_ptr(), 6) }, 6);
+        assert_eq!((st[4], st[5]), (1.0, 1.0), "resize clamps viewport");
+        pluto_android_destroy(h);
     }
 
     /// In-process engine proof: local HTTP page -> navigate ->

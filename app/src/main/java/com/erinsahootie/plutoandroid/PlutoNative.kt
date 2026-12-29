@@ -14,6 +14,12 @@ object PlutoNative {
     external fun goForward(handle: Long): Int
     /** Bit 0 = can go back, bit 1 = can go forward. */
     external fun historyState(handle: Long): Int
+    /** 0 idle, 1 loading, 2 failed. Core-owned: set on
+     *  navigate/load-progress, cleared on commit/failure,
+     *  so same-title loads cannot stick the loading bar. */
+    external fun loadState(handle: Long): Int
+    /** Failure reason when loadState()==2, else empty. */
+    external fun loadError(handle: Long): String?
     external fun resize(handle: Long, width: Int, height: Int)
     external fun touch(handle: Long, action: Int, x: Float, y: Float)
     /** Finger-drag scroll: wheel delta (CSS px) at viewport

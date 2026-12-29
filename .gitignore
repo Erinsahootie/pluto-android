@@ -6,3 +6,5 @@ local.properties
 *.aab
 app/src/main/jniLibs/
 vendor/
+.apk-build/
+.kotlin/

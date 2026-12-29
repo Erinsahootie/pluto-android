@@ -8,6 +8,7 @@ import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
+import android.content.Intent
 import android.os.Bundle
 import android.util.Log
 import android.view.Choreographer
@@ -34,14 +35,18 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -105,6 +110,7 @@ private fun TabScrollArrow(
                 if (!enabled) return@pointerInput
                 detectTapGestures(onPress = {
                     pressed = true
+                    try {
                     onInteract()
                     val pageJob = scope.launch {
                         scrollState.animateScrollTo(
@@ -129,7 +135,12 @@ private fun TabScrollArrow(
                         tryAwaitRelease()
                         holdJob.cancel()
                     }
-                    pressed = false
+                    } finally {
+                        // Also runs when pointerInput(enabled)
+                        // restarts mid-press (arrow hit its
+                        // end): pressed must not stick lit.
+                        pressed = false
+                    }
                 })
             },
         contentAlignment = Alignment.Center
@@ -267,13 +278,39 @@ class MainActivity : ComponentActivity() {
         // mouse hover at the top) and slides back up this
         // long after the last tab interaction, unless the
         // mouse is hovering it. Page drag-scroll hides it
-        // immediately. The address bar never hides.
+        // immediately. Tabs sit next to (below) the address
+        // bar. Full-canvas option: the address bar joins
+        // the same auto-hide, leaving the whole screen to
+        // the page; top-edge swipe / mouse hover at the
+        // top brings both back.
         private const val TABS_HIDE_MS = 4000L
     }
     private var handle: Long = -1
+    // http/https link from another app (VIEW intent, cold
+    // start or onNewIntent via singleTop). Compose consumes
+    // it (navigate + clear); state so a warm-start link
+    // recomposes instead of being read once and lost.
+    private var incomingUrl by mutableStateOf<String?>(null)
+
+    private fun captureViewIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_VIEW) {
+            val u = intent.dataString
+            if (!u.isNullOrBlank()) {
+                Log.i(TAG, "VIEW intent url=$u")
+                incomingUrl = u
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureViewIntent(intent)
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        captureViewIntent(intent)
         handle = PlutoNative.create(1080, 2400, filesDir.absolutePath)
         Log.i(TAG, "create handle=$handle dataDir=${filesDir.absolutePath}")
         if (handle < 0) Log.e(TAG, "PlutoNative.create failed")
@@ -304,14 +341,18 @@ class MainActivity : ComponentActivity() {
 
     @Composable
     private fun PlutoChrome() {
-        var url by remember { mutableStateOf("https://example.com") }
+        var url by rememberSaveable { mutableStateOf("https://example.com") }
         // AndroidView factory runs once; read the URL through
         // this state so surfaceCreated never sees a stale value.
         val urlState = rememberUpdatedState(url)
-        var tabs by remember { mutableStateOf(listOf("Example")) }
-        var activeTab by remember { mutableIntStateOf(0) }
+        var tabs by rememberSaveable(
+            saver = listSaver(save = { it.value },
+                restore = { mutableStateOf(it) })) {
+            mutableStateOf(listOf("Example")) }
+        var activeTab by rememberSaveable { mutableIntStateOf(0) }
         var status by remember { mutableStateOf("Loading https://example.com …") }
         var loading by remember { mutableStateOf(true) }
+        var loadFailed by remember { mutableStateOf(false) }
         // Session history (core-owned, commit-recorded):
         // polled below, drives the ‹ › buttons and whether
         // system Back traverses or exits the app.
@@ -354,9 +395,15 @@ class MainActivity : ComponentActivity() {
         // the Column: showing/hiding must not resize the
         // SurfaceView, or every toggle would send the
         // engine a resize + full re-layout (the rotation
-        // thrash). Address bar stays in the Column, always
-        // accessible; tabs slide down from under it.
+        // thrash). Tabs slide down from under the address
+        // bar; full-canvas hides both (see below).
         var tabsVisible by remember { mutableStateOf(true) }
+        // Full-canvas option (persisted): address bar
+        // auto-hides together with the tab strip.
+        val chromePrefs = remember {
+            getSharedPreferences("pluto-chrome", MODE_PRIVATE) }
+        var fullCanvas by remember { mutableStateOf(
+            chromePrefs.getBoolean("fullCanvas", false)) }
         var tabsInteractAt by remember {
             mutableLongStateOf(System.currentTimeMillis()) }
         var tabsHover by remember { mutableStateOf(false) }
@@ -377,6 +424,7 @@ class MainActivity : ComponentActivity() {
         fun hideTabs(why: String) {
             if (tabsVisible) Log.i(TAG, "tabs hide ($why)")
             tabsVisible = false
+            tabsHover = false
         }
         // Mouse left a tab control: auto-hide timer runs
         // from now (shared by Tabs button + tab strip).
@@ -385,8 +433,9 @@ class MainActivity : ComponentActivity() {
             tabsInteractAt = System.currentTimeMillis()
         }
         LaunchedEffect(tabsVisible, tabsInteractAt, tabsHover,
-            scrollInteracting) {
+            scrollInteracting, urlFocused) {
             if (!tabsVisible) return@LaunchedEffect
+            if (urlFocused) return@LaunchedEffect
             if (scrollInteracting) {
                 hideTabs("page scroll")
                 return@LaunchedEffect
@@ -407,8 +456,11 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(tabs.size) {
             if (tabs.size > tabCountSeen &&
                 activeTab == tabs.lastIndex)
+                // maxValue may not include the new tab yet
+                // (layout pending); aim by tab-width estimate,
+                // clamped by the scroll state itself.
                 tabScrollState.animateScrollTo(
-                    tabScrollState.maxValue)
+                    tabScrollStepPx * tabs.lastIndex)
             tabCountSeen = tabs.size
         }
         // For the SurfaceView factory (top-edge swipe /
@@ -430,7 +482,11 @@ class MainActivity : ComponentActivity() {
         })
         val setZoomUi = rememberUpdatedState<(Float) -> Unit>({ zoomUi = it })
         fun go(u: String) {
-            loading = true; status = "Loading $u …"
+            // New page starts unzoomed; pinch zoom is a
+            // view transform on the old page, not the site.
+            zoomState.reset(); zoomUi = 1f
+            loading = true; loadFailed = false
+            status = "Loading $u …"
             val r = PlutoNative.navigate(handle, u)
             Log.i(TAG, "navigate url=$u result=$r")
             if (r != 0) { loading = false; status = "Failed to start load (result $r): $u" }
@@ -440,11 +496,23 @@ class MainActivity : ComponentActivity() {
                 else PlutoNative.goForward(handle)
             Log.i(TAG, "goHistory back=$back result=$r")
             if (r == 0) {
-                loading = true
+                zoomState.reset(); zoomUi = 1f
+                loading = true; loadFailed = false
                 status = if (back) "Going back …"
                     else "Going forward …"
             } else status = if (back) "Nothing to go back to"
                 else "Nothing to go forward to"
+        }
+        // External VIEW link (cold or warm start): load it
+        // in this tab/history. Cold start may also fire the
+        // surfaceCreated initial navigate at the default
+        // URL first; this navigate lands after and wins.
+        LaunchedEffect(incomingUrl) {
+            incomingUrl?.let { u ->
+                url = u
+                go(u)
+                incomingUrl = null
+            }
         }
         // System Back traverses history while there is
         // somewhere to go; at the oldest entry it falls
@@ -468,7 +536,6 @@ class MainActivity : ComponentActivity() {
                             lastTitle = t
                             Log.i(TAG, "tab title=$t")
                             tabs = tabs.toMutableList().also { val ai = activeTabState.value; if (ai in it.indices) it[ai] = t }
-                            loading = false; status = "Loaded: $t"
                         }
                         PlutoNative.scrollState(handle)?.let { bytes ->
                             if (bytes.size >= 24) {
@@ -496,11 +563,33 @@ class MainActivity : ComponentActivity() {
                         if (!u.isNullOrBlank() && u != lastUrl) {
                             lastUrl = u
                             Log.i(TAG, "currentUrl=$u")
-                            if (loading) status = "Fetching $u …"
+                            if (loading) status = "Loading $u …"
                             // Keep the address bar honest after
                             // link clicks / Back / redirects,
                             // without fighting live typing.
                             if (!urlFocusedState.value) url = u
+                        }
+                        // Core-owned load state: commit/failure
+                        // clears it even when the title never
+                        // changes (reload, same-title pages).
+                        when (PlutoNative.loadState(handle)) {
+                            1 -> if (!loading) {
+                                loading = true; loadFailed = false
+                                status = "Loading …"
+                            }
+                            2 -> if (loading || !loadFailed) {
+                                loading = false; loadFailed = true
+                                val err = PlutoNative.loadError(handle)
+                                status = "Load failed" +
+                                    if (err.isNullOrBlank()) ""
+                                    else ": $err"
+                                Log.w(TAG, "load failed: $err")
+                            }
+                            else -> if (loading) {
+                                loading = false
+                                status = "Loaded" +
+                                    (lastTitle?.let { ": $it" } ?: "")
+                            }
                         }
                         val hs = PlutoNative.historyState(handle)
                         val nb = (hs and 1) != 0
@@ -516,14 +605,28 @@ class MainActivity : ComponentActivity() {
             handler.postDelayed(poll, 150)
             onDispose { handler.removeCallbacks(poll) }
         }
-        Column(Modifier.fillMaxSize().background(PlutoBg)
+        Box(Modifier.fillMaxSize().background(PlutoBg)
             .windowInsetsPadding(WindowInsets.safeDrawing)) {
-            // URL bar. Always visible/accessible; the tab
-            // strip auto-hides as an overlay below it (see
-            // content Box). Tabs button: tap toggles, swipe
-            // down reveals / swipe up hides, mouse hover
-            // reveals. Large text for readability.
-            Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            // URL bar overlay at the top; the tab strip
+            // auto-hides next to it (below it, over the
+            // content top). Normally the address bar stays
+            // pinned and content is padded below it; in
+            // full-canvas mode it auto-hides with the tabs
+            // and content takes the whole screen. Tabs
+            // button: tap toggles, swipe down reveals /
+            // swipe up hides, mouse hover reveals.
+            androidx.compose.animation.AnimatedVisibility(
+                visible = !fullCanvas || tabsVisible || urlFocused,
+                enter = slideInVertically(tween(250)) { -it } + fadeIn(tween(250)),
+                exit = slideOutVertically(tween(250)) { -it } + fadeOut(tween(250)),
+                modifier = Modifier.align(Alignment.TopCenter)
+                    .fillMaxWidth()
+            ) {
+            Row(Modifier.fillMaxWidth().background(PlutoBg)
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .mouseHover(
+                    onEnter = { tabsHover = true },
+                    onExit = { endTabsHover() }),
                 verticalAlignment = Alignment.CenterVertically) {
                 NavArrow("‹", canBack) { goHistory(back = true) }
                 NavArrow("›", canForward) { goHistory(back = false) }
@@ -555,14 +658,62 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.padding(
                             horizontal = 12.dp, vertical = 6.dp))
                 }
-                OutlinedTextField(
-                    value = url, onValueChange = { url = it },
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(fontSize = 16.sp),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(onGo = {
-                        go(url); hideTabs("Go") }),
-                    trailingIcon = {
+                // Full-canvas toggle: ON = address bar
+                // auto-hides with the tabs (whole screen
+                // page, top-edge swipe brings chrome back);
+                // OFF = address bar pinned.
+                Surface(
+                    color = if (fullCanvas) PlutoAccent else PlutoHover,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.padding(end = 8.dp)
+                        .border(2.dp, Color.White, RoundedCornerShape(8.dp))
+                        .clickable {
+                            fullCanvas = !fullCanvas
+                            chromePrefs.edit()
+                                .putBoolean("fullCanvas", fullCanvas)
+                                .apply()
+                            Log.i(TAG, "fullCanvas=$fullCanvas")
+                            showTabs("Full toggle")
+                        }
+                        .semantics {
+                            role = Role.Switch
+                            contentDescription =
+                                "Full canvas, address bar auto-hide"
+                        }
+                ) {
+                    Text(if (fullCanvas) "⛶ Full" else "⛶",
+                        color = Color.White, fontSize = 18.sp,
+                        modifier = Modifier.padding(
+                            horizontal = 10.dp, vertical = 6.dp))
+                }
+                Surface(
+                    color = PlutoBg,
+                    shape = RoundedCornerShape(8.dp),
+                    modifier = Modifier.weight(1f).height(44.dp)
+                        .border(2.dp,
+                            if (urlFocused) PlutoAccent
+                            else PlutoHover,
+                            RoundedCornerShape(8.dp))
+                ) {
+                    Row(verticalAlignment =
+                        Alignment.CenterVertically) {
+                        BasicTextField(
+                            value = url,
+                            onValueChange = { url = it },
+                            singleLine = true,
+                            textStyle = LocalTextStyle.current
+                                .copy(fontSize = 16.sp,
+                                    color = Color.White),
+                            cursorBrush = SolidColor(PlutoAccent),
+                            keyboardOptions = KeyboardOptions(
+                                imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(
+                                onGo = {
+                                    go(url); hideTabs("Go") }),
+                            modifier = Modifier.weight(1f)
+                                .padding(start = 12.dp)
+                                .onFocusChanged {
+                                    urlFocused = it.isFocused })
                         IconButton(
                             onClick = { go(url); hideTabs("Go") },
                             modifier = Modifier.size(36.dp)
@@ -570,23 +721,17 @@ class MainActivity : ComponentActivity() {
                             Text("→", color = Color(0xFF9E9E9E),
                                 fontSize = 22.sp)
                         }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = PlutoAccent,
-                        unfocusedBorderColor = PlutoHover,
-                        focusedTextColor = Color.White,
-                        unfocusedTextColor = Color.White
-                    ),
-                    modifier = Modifier.weight(1f).height(44.dp)
-                        .onFocusChanged { urlFocused = it.isFocused }
-                )
+                    }
+                }
+            }
             }
             // Loading bar + status live at the bottom of the
             // content (overlay below), only while fetching /
             // actively loading, small. Nothing at rest.
             // Web content: engine frame (RGBA bitmap seam) blitted
             // into the SurfaceView. Vulkan surface is next stage.
-            Box(Modifier.fillMaxSize().padding(top = 8.dp)) {
+            Box(Modifier.fillMaxSize()
+                .padding(top = if (fullCanvas) 0.dp else 60.dp)) {
             AndroidView(
                 factory = { ctx ->
                     SurfaceView(ctx).apply {
@@ -1003,8 +1148,20 @@ class MainActivity : ComponentActivity() {
                                     return true
                                 }
                             })
+                        // Second tap of a double-tap must not
+                        // also click the page (zooming a link
+                        // navigated it). First tap still clicks:
+                        // delaying it for tap-confirm would make
+                        // every link feel laggy.
+                        var suppressTap = false
                         val tapDetector = GestureDetector(ctx,
                             object : GestureDetector.SimpleOnGestureListener() {
+                                override fun onDoubleTapEvent(e: MotionEvent): Boolean {
+                                    if (e.actionMasked ==
+                                        MotionEvent.ACTION_DOWN)
+                                        suppressTap = true
+                                    return super.onDoubleTapEvent(e)
+                                }
                                 override fun onDoubleTap(e: MotionEvent): Boolean {
                                     if (zoomState.scale > 1.01f) zoomState.reset()
                                     else zoomState.setScale(2.5f, e.x, e.y, width, height)
@@ -1021,6 +1178,7 @@ class MainActivity : ComponentActivity() {
                         // tap still clicks through. Fling keeps
                         // scrolling with decaying velocity.
                         var dragScrolling = false
+                        var pinchActive = false
                         // Swipe down from the content top edge
                         // (at scroll-top, where a downward
                         // drag cannot scroll the page anyway)
@@ -1107,12 +1265,42 @@ class MainActivity : ComponentActivity() {
                             scaleDetector.onTouchEvent(e)
                             tapDetector.onTouchEvent(e)
                             if (e.pointerCount > 1 || scaleDetector.isInProgress) {
+                                if (!pinchActive) {
+                                    pinchActive = true
+                                    // Pinch takes over: cancel the
+                                    // page pointer / drag-scroll /
+                                    // fling the first finger started,
+                                    // or the page is left with a
+                                    // stuck-down pointer and the
+                                    // scrollbar stuck visible.
+                                    stopFling()
+                                    if (dragScrolling) {
+                                        dragScrolling = false
+                                        onScrollInteracting.value(false)
+                                    } else if (!suppressTap) {
+                                        engineTouch(3, e.x, e.y)
+                                    }
+                                    velocity?.recycle(); velocity = null
+                                }
                                 true // pinch: do not forward to page
+                            } else if (pinchActive &&
+                                e.actionMasked != MotionEvent.ACTION_DOWN) {
+                                // Fingers lifting out of a pinch:
+                                // swallow until the next fresh down
+                                // so the last finger-up is not a
+                                // page click at the pinch point.
+                                if (e.actionMasked ==
+                                    MotionEvent.ACTION_UP ||
+                                    e.actionMasked ==
+                                    MotionEvent.ACTION_CANCEL)
+                                    pinchActive = false
+                                true
                             } else if (zoomState.scale > 1.01f) {
                                 // Zoomed: drag pans; a short still
                                 // tap still clicks through.
                                 when (e.actionMasked) {
                                     MotionEvent.ACTION_DOWN -> {
+                                        pinchActive = false
                                         lastX = e.x; lastY = e.y
                                         downX = e.x; downY = e.y
                                         downAt = e.eventTime
@@ -1124,17 +1312,20 @@ class MainActivity : ComponentActivity() {
                                     }
                                     MotionEvent.ACTION_UP -> {
                                         val dx = e.x - downX; val dy = e.y - downY
-                                        if (dx * dx + dy * dy < 24f * 24f &&
+                                        if (!suppressTap &&
+                                            dx * dx + dy * dy < 24f * 24f &&
                                             e.eventTime - downAt < 300) {
                                             engineTouch(0, e.x, e.y)
                                             engineTouch(1, e.x, e.y)
                                         }
+                                        suppressTap = false
                                     }
                                 }
                                 true
                             } else {
                                 when (e.actionMasked) {
                                     MotionEvent.ACTION_DOWN -> {
+                                        pinchActive = false
                                         stopFling()
                                         dragScrolling = false
                                         edgeReveal = false
@@ -1144,7 +1335,8 @@ class MainActivity : ComponentActivity() {
                                         velocity?.recycle()
                                         velocity = VelocityTracker.obtain()
                                         velocity?.addMovement(e)
-                                        engineTouch(0, e.x, e.y)
+                                        if (!suppressTap)
+                                            engineTouch(0, e.x, e.y)
                                     }
                                     MotionEvent.ACTION_MOVE -> {
                                         velocity?.addMovement(e)
@@ -1206,9 +1398,11 @@ class MainActivity : ComponentActivity() {
                                                 onScrollInteracting
                                                     .value(false)
                                             }
-                                        } else if (!edgeReveal) {
+                                        } else if (!edgeReveal &&
+                                            !suppressTap) {
                                             engineTouch(1, e.x, e.y)
                                         }
+                                        suppressTap = false
                                         velocity?.recycle(); velocity = null
                                         dragScrolling = false
                                         edgeReveal = false
@@ -1217,9 +1411,13 @@ class MainActivity : ComponentActivity() {
                                         if (edgeReveal) {
                                             // Already cancelled when
                                             // the tabs revealed.
-                                        } else if (!dragScrolling)
+                                        } else if (!dragScrolling &&
+                                            !suppressTap)
                                             engineTouch(3, e.x, e.y)
-                                        else onScrollInteracting.value(false)
+                                        else if (dragScrolling)
+                                            onScrollInteracting
+                                                .value(false)
+                                        suppressTap = false
                                         velocity?.recycle(); velocity = null
                                         dragScrolling = false
                                         edgeReveal = false
@@ -1321,6 +1519,99 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            // Horizontal scrollbar: same visibility rules as
+            // the vertical rail; wide pages (desktop layouts,
+            // tables) previously had no position indicator or
+            // drag handle for x at all.
+            scrollUi?.let { st ->
+                val maxX = st[2]; val viewW = st[4]
+                if (maxX > 0f && viewW > 0f &&
+                    (scrollbarVisible || scrollbarAlpha > 0.01f)) {
+                    BoxWithConstraints(Modifier.fillMaxSize()
+                        .graphicsLayer(alpha = scrollbarAlpha)) {
+                        val trackW = maxWidth
+                        val thumbFrac = (viewW / (viewW + maxX))
+                            .coerceIn(0.05f, 1f)
+                        val thumbW = (trackW * thumbFrac)
+                            .coerceAtLeast(48.dp)
+                        val travel = (trackW - thumbW)
+                            .coerceAtLeast(0.dp)
+                        val frac = (st[0] / maxX).coerceIn(0f, 1f)
+                        Box(Modifier.align(Alignment.BottomStart)
+                            .fillMaxWidth().height(22.dp)
+                            .then(if (scrollbarVisible)
+                                Modifier.pointerInput(Unit) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val down = awaitFirstDown()
+                                        if (down.type ==
+                                            PointerType.Mouse)
+                                            onMouseDetected.value()
+                                        onScrollInteracting.value(true)
+                                        fun applyAt(xPx: Float) {
+                                            val cur =
+                                                scrollUiState.value
+                                                    ?: return
+                                            val mX = cur[2]
+                                            val vW = cur[4]
+                                            if (mX <= 0f ||
+                                                vW <= 0f) return
+                                            val thumbPx =
+                                                (size.width *
+                                                    (vW / (vW + mX)))
+                                                    .coerceAtLeast(
+                                                        48.dp.toPx())
+                                            val travelPx =
+                                                (size.width - thumbPx)
+                                                    .coerceAtLeast(1f)
+                                            val f = ((xPx -
+                                                thumbPx / 2f) /
+                                                travelPx)
+                                                .coerceIn(0f, 1f)
+                                            val newX = f * mX
+                                            val copy = cur.copyOf()
+                                            copy[0] = newX
+                                            scrollUi = copy
+                                            PlutoNative.setScroll(
+                                                handle, newX, cur[1])
+                                        }
+                                        applyAt(down.position.x)
+                                        down.consume()
+                                        while (true) {
+                                            val event =
+                                                awaitPointerEvent()
+                                            val change = event.changes
+                                                .firstOrNull() ?: break
+                                            if (!change.pressed) break
+                                            if (change
+                                                .positionChange().x
+                                                != 0f)
+                                                applyAt(
+                                                    change.position.x)
+                                            change.consume()
+                                        }
+                                        onScrollInteracting.value(false)
+                                        Log.i(TAG, "h-scrollbar drag x=" +
+                                            scrollUiState.value?.get(0))
+                                    }
+                                }
+                                } else Modifier)) {
+                            Box(Modifier.align(Alignment.BottomStart)
+                                .fillMaxWidth().height(10.dp)
+                                .background(
+                                    PlutoHover.copy(alpha = 0.55f),
+                                    RoundedCornerShape(5.dp)))
+                            Box(Modifier.align(Alignment.BottomStart)
+                                .offset(x = travel * frac)
+                                .height(14.dp).width(thumbW)
+                                .background(PlutoAccent,
+                                    RoundedCornerShape(7.dp))
+                                .border(1.dp, Color.White,
+                                    RoundedCornerShape(7.dp)))
+                        }
+                    }
+                }
+            }
             if (zoomUi > 1.01f) {
                 Button(
                     onClick = { zoomState.reset(); zoomUi = 1f },
@@ -1332,11 +1623,11 @@ class MainActivity : ComponentActivity() {
             // actively loading, small (3dp bar, 12sp status),
             // overlaid on the content's bottom edge so it
             // never takes layout space or shows at rest.
-            if (loading) {
+            if (loading || loadFailed) {
                 Column(Modifier.align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .background(PlutoBg.copy(alpha = 0.85f))) {
-                    LinearProgressIndicator(
+                    if (loading) LinearProgressIndicator(
                         color = PlutoAccent, trackColor = PlutoHover,
                         modifier = Modifier.fillMaxWidth().height(3.dp))
                     Text(status, color = Color.White, fontSize = 12.sp,
@@ -1346,8 +1637,8 @@ class MainActivity : ComponentActivity() {
                             .padding(horizontal = 8.dp, vertical = 2.dp))
                 }
             }
-            // Tab strip overlay: slides down from the top
-            // (from under the always-visible address bar)
+            // Tab strip overlay: next to the address bar,
+            // slides down from under it
             // on a reveal event, slides back up on
             // auto-hide / swipe up / page scroll. Overlay,
             // not layout, so no SurfaceView resize.
@@ -1357,6 +1648,7 @@ class MainActivity : ComponentActivity() {
                 exit = slideOutVertically(tween(250)) { -it } + fadeOut(tween(250)),
                 modifier = Modifier.align(Alignment.TopCenter)
                     .fillMaxWidth()
+                    .padding(top = if (fullCanvas) 52.dp else 0.dp)
             ) {
                 Row(Modifier.fillMaxWidth()
                     .background(PlutoBg.copy(alpha = 0.97f))
@@ -1414,7 +1706,7 @@ class MainActivity : ComponentActivity() {
                                     color = Color.White,
                                     fontSize = 16.sp,
                                     maxLines = 1, softWrap = false,
-                                    overflow = TextOverflow.Ellipsis,
+                                    overflow = TextOverflow.Clip,
                                     onTextLayout = {
                                         titleOverflow =
                                             it.hasVisualOverflow
