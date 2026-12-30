@@ -311,6 +311,11 @@ impl History {
     fn effective(&self) -> Option<usize> {
         self.pending.or(self.index)
     }
+    fn pending_url(&self) -> Option<&str> {
+        self.pending
+            .and_then(|p| self.entries.get(p))
+            .map(String::as_str)
+    }
     fn can_back(&self) -> bool {
         self.effective().is_some_and(|i| i > 0)
     }
@@ -675,8 +680,9 @@ impl Browser {
             LoadEvent::Crashed => self.history.cancel_traversal(),
         }
     }
-    /// False when there is no live engine to take the
-    /// navigation — the shell must see that, not a fake 0.
+    /// Typed address-bar navigation: normalize/reject
+    /// first. False when rejected or no live engine took
+    /// it — the shell must see that, not a fake 0.
     fn navigate(&mut self, url: &str) -> bool {
         let url = match normalize_url(url) {
             Ok(url) => url,
@@ -688,6 +694,22 @@ impl Browser {
                 return false;
             }
         };
+        self.dispatch(url, false)
+    }
+    /// Dispatch an already-trusted URL verbatim (typed
+    /// input after `normalize_url`, or the reload target).
+    /// Reload must not re-normalize: a page the engine
+    /// committed may carry a scheme typed input may not
+    /// (`data:`, `blob:`) or characters normalization
+    /// would read as a search query, and re-running it
+    /// turned Reload of such a page into a rejection or
+    /// a DuckDuckGo search for the URL itself.
+    /// `traversal` re-dispatches a pending Back/Forward
+    /// step (reload pressed before its commit landed):
+    /// pending is kept so the commit lands on that entry
+    /// instead of pushing a duplicate and truncating the
+    /// forward tail, and the engine still fires popstate.
+    fn dispatch(&mut self, url: String, traversal: bool) -> bool {
         plog!("navigate handle-url={url}");
         self.url = url.clone();
         // Retry target from dispatch, so Reload after a
@@ -703,12 +725,18 @@ impl Browser {
         // redirects/link clicks record the final URL. The
         // skeleton build has no commits: record here so the
         // history API is exercisable in host tests.
-        self.history.fresh_navigation();
+        if !traversal {
+            self.history.fresh_navigation();
+        }
         #[cfg(not(feature = "engine"))]
-        self.history.commit(&url, false);
+        {
+            let _ = traversal;
+            self.history.commit(&url, false);
+        }
         #[cfg(feature = "engine")]
         {
             let ok = match &mut self.engine {
+                Some(e) if traversal => e.navigate_traversal(&url),
                 Some(e) => e.navigate(&url),
                 None => {
                     plog!("navigate failed: no engine");
@@ -718,6 +746,9 @@ impl Browser {
             if ok {
                 self.set_loading();
             } else {
+                if traversal {
+                    self.history.cancel_traversal();
+                }
                 // Dispatch failed (no/dead engine): report
                 // failed, not idle — the shell otherwise
                 // shows "Loaded" for a page never requested.
@@ -734,14 +765,16 @@ impl Browser {
         }
     }
     /// Reload the current page (or retry the last failed
-    /// typed navigation — see `reload_url`). Polls first
-    /// so a commit that landed since the shell's last poll
-    /// (redirect, link click) is the target, not the stale
-    /// pre-commit URL. Goes through `navigate`, so history
-    /// dedups the same-URL commit (no duplicate entry,
-    /// forward tail kept) and a pending traversal is
-    /// superseded. False when there is nothing to reload
-    /// or no live engine took the dispatch.
+    /// typed/traversal navigation — see `reload_url`).
+    /// Polls first so a commit that landed since the
+    /// shell's last poll (redirect, link click) is the
+    /// target, not the stale pre-commit URL. Dispatches
+    /// verbatim (see `dispatch`), so history dedups the
+    /// same-URL commit (no duplicate entry, forward tail
+    /// kept); when the target is a traversal still in
+    /// flight, that step is re-dispatched as a traversal
+    /// rather than superseded. False when there is
+    /// nothing to reload or no live engine took it.
     fn reload(&mut self) -> bool {
         self.poll();
         let target = self.reload_url.clone();
@@ -750,7 +783,8 @@ impl Browser {
             return false;
         }
         plog!("reload url={target}");
-        self.navigate(&target)
+        let traversal = self.history.pending_url() == Some(target.as_str());
+        self.dispatch(target, traversal)
     }
     fn resize(&mut self, width: i32, height: i32) {
         // Viewport is CSS px (surface / density from Kotlin);
@@ -811,6 +845,11 @@ impl Browser {
     fn traverse(&mut self, url: String) -> bool {
         plog!("traverse url={url}");
         self.url = url.clone();
+        // Retry target from dispatch, as in `dispatch`:
+        // Reload while this traversal is in flight (or
+        // after it fails) must target this entry, not the
+        // page being left. The commit re-sets it anyway.
+        self.reload_url = url.clone();
         #[cfg(feature = "engine")]
         {
             let ok = match &mut self.engine {
@@ -831,10 +870,7 @@ impl Browser {
         #[cfg(not(feature = "engine"))]
         {
             // Skeleton: no commit will arrive, land it now.
-            // Reload target moves with the landed traversal,
-            // as the engine commit event does there.
             self.history.commit(&url, false);
-            self.reload_url = url;
             true
         }
     }
@@ -2238,6 +2274,57 @@ mod tests {
         assert_eq!(pluto_android_load_state(h), 0);
         pluto_android_destroy(h);
         assert_eq!(pluto_android_reload(h), -1, "destroyed handle");
+    }
+
+    /// Reload dispatches the committed URL verbatim, not
+    /// through typed-input normalization: a `data:` page
+    /// the engine committed (link click) is not a typed
+    /// `data:` the address bar must reject, and a
+    /// committed URL normalization would read as a query
+    /// must not become a search for itself. Reload during
+    /// a pending Back traversal re-dispatches that step:
+    /// its commit lands on the pending entry, keeping the
+    /// forward tail instead of pushing a duplicate.
+    #[cfg(not(feature = "engine"))]
+    #[test]
+    fn reload_committed_verbatim_and_pending_traversal() {
+        let h = pluto_android_create(800, 600);
+        assert!(h >= 0);
+        let nav = |u: &str| {
+            let c = std::ffi::CString::new(u).unwrap();
+            unsafe { pluto_android_navigate(h, c.as_ptr()) }
+        };
+        let url = || with_browser(h, |b| b.url.clone()).unwrap();
+        assert_eq!(nav("a.example"), 0);
+        with_browser(h, |b| {
+            b.apply_load_event(LoadEvent::Commit(
+                "data:text/html,hello".into(),
+                false,
+            ))
+        });
+        assert_eq!(pluto_android_reload(h), 0, "data: reload not rejected");
+        assert_eq!(url(), "data:text/html,hello");
+        assert_eq!(pluto_android_load_state(h), 0);
+        // No duplicate data: entry: Back still lands on a.
+        assert_eq!(pluto_android_go_back(h), 0);
+        assert_eq!(url(), "https://a.example");
+        assert_eq!(pluto_android_go_forward(h), 0);
+        assert_eq!(url(), "data:text/html,hello");
+        pluto_android_destroy(h);
+
+        // Pending traversal (engine timing simulated on a
+        // bare Browser): at c, Back to b in flight, Reload.
+        let mut b = Browser::new(800, 600, Arc::new(AtomicU64::new(0)), "");
+        for u in ["https://a.example/", "https://b.example/", "https://c.example/"] {
+            b.apply_load_event(LoadEvent::Commit(u.into(), false));
+        }
+        assert_eq!(b.history.back().as_deref(), Some("https://b.example/"));
+        b.reload_url = "https://b.example/".into(); // traverse dispatch
+        assert!(b.reload());
+        assert_eq!(b.url, "https://b.example/");
+        assert_eq!(b.history.entries.len(), 3, "no duplicate b");
+        assert!(b.history.can_back() && b.history.can_forward(), "on b, c kept");
+        assert_eq!(b.history.forward().as_deref(), Some("https://c.example/"));
     }
 
     #[test]
