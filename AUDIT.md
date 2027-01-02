@@ -1,6 +1,6 @@
 # Pluto crate audit for Android (2026-12-17, Pluto @ 4450646)
 
-Read-only audit of ~/workspace/infektedpc/pluto. Nothing there modified;
+Read-only audit of the Pluto checkout. Nothing there modified;
 spike build output kept outside that tree.
 
 ## Verdict

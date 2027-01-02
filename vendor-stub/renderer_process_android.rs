@@ -13,7 +13,7 @@
 //! already handles (crash report / in-process fallback when
 //! allowed). The real fix belongs upstream in Pluto —
 //! `#[cfg(target_os = "android")]` around this module — and
-//! needs Erin/Joel's go-ahead; this stub keeps the Pluto
+//! needs maintainer approval; this stub keeps the Pluto
 //! checkout untouched meanwhile.
 
 use std::io;
@@ -39,6 +39,8 @@ pub fn parse_renderer_args_full() -> Option<RendererArgs> {
     None
 }
 
+/// Renderer-child entry point: unsupported on Android, so
+/// this always reports failure instead of serving a tab.
 pub fn run_renderer_child(
     _fd: RawFd,
     _tab_id: u64,
@@ -60,6 +62,8 @@ pub struct RendererProcess {
 }
 
 impl RendererProcess {
+    /// Spawning a renderer child is unsupported on Android;
+    /// tabs run in-process in the core instead.
     pub async fn spawn_with_engine(
         _exe: &Path,
         _envs: &[(&str, &str)],
@@ -73,6 +77,7 @@ impl RendererProcess {
         ))
     }
 
+    /// No child process exists to receive browser messages.
     pub async fn send(&mut self, _message: &BrowserToRenderer) -> io::Result<()> {
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -80,14 +85,17 @@ impl RendererProcess {
         ))
     }
 
+    /// No child process exists to produce renderer messages.
     pub async fn recv(&mut self) -> io::Result<Option<RendererToBrowser>> {
         Ok(None)
     }
 
+    /// Nothing to shut down; closing always succeeds cleanly.
     pub async fn close(self) -> Closed {
         Closed::Clean
     }
 
+    /// Grace-period close; same no-op as `close` on Android.
     pub async fn close_with_grace(self, _grace: Duration) -> Closed {
         Closed::Clean
     }

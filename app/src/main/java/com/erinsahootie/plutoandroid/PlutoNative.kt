@@ -1,11 +1,24 @@
 package com.erinsahootie.plutoandroid
 
-/** JNI bridge to pluto-android-core (core/src/lib.rs). */
+/**
+ * JNI bridge to pluto-android-core (`core/src/lib.rs`).
+ *
+ * This is the only seam between the Compose UI in
+ * MainActivity.kt and the Rust engine: chrome actions call
+ * [navigate]/[goBack]/[goForward]/[reload], the SurfaceView
+ * polls [frameSeq] and pulls pixels with [renderBitmap], and
+ * gestures forward through [touch]/[wheel]/[setScroll]/[key].
+ * Each function maps 1:1 to a `Java_..._PlutoNative_*` symbol
+ * in the core's `jni_bridge` module.
+ */
 object PlutoNative {
     init { System.loadLibrary("pluto_android_core") }
     /** dataDir = app private filesDir; engine HOME/TMPDIR live there. */
     external fun create(width: Int, height: Int, dataDir: String): Long
+    /** Tear down the browser handle (activity onDestroy). */
     external fun destroy(handle: Long)
+    /** Address-bar navigation. 0 = dispatched, -1 = rejected
+     *  (see [loadError]) or bad handle. */
     external fun navigate(handle: Long, url: String): Int
     /** Session-history traversal (host-owned in core, entries
      *  recorded on commit). 0 = dispatched, -1 = nowhere to
@@ -26,7 +39,9 @@ object PlutoNative {
     external fun loadState(handle: Long): Int
     /** Failure reason when loadState()==2, else empty. */
     external fun loadError(handle: Long): String?
+    /** Surface resized/rotated: set the engine viewport. */
     external fun resize(handle: Long, width: Int, height: Int)
+    /** Tap/press on the page surface (viewport coords). */
     external fun touch(handle: Long, action: Int, x: Float, y: Float)
     /** Finger-drag scroll: wheel delta (CSS px) at viewport
      *  coords. Positive dy = finger dragged up, content moves
@@ -38,6 +53,7 @@ object PlutoNative {
     /** 24 bytes: 6 little-endian f32 — scroll x, y, max x,
      *  max y, viewport w, h (CSS px). Null on bad handle. */
     external fun scrollState(handle: Long): ByteArray?
+    /** One typed character for the focused page element. */
     external fun key(handle: Long, codepoint: Int)
 
     /**
@@ -56,6 +72,8 @@ object PlutoNative {
      */
     external fun renderBitmap(handle: Long, width: Int, height: Int): ByteArray?
     /** Null only if the JNI string allocation fails. */
+    /** Current page title for the tab strip / window. */
     external fun title(handle: Long): String?
+    /** Committed URL shown in the address bar. */
     external fun currentUrl(handle: Long): String?
 }

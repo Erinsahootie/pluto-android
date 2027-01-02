@@ -1,5 +1,19 @@
 package com.erinsahootie.plutoandroid
 
+/**
+ * Browser shell UI: tab strip, address bar, navigation
+ * controls, and the SurfaceView that displays engine frames.
+ *
+ * How the parts link: [MainActivity] owns the native handle
+ * from [PlutoNative.create]; [MainActivity.PlutoChrome] wires
+ * address-bar and button actions to [PlutoNative] calls, polls
+ * [PlutoNative.frameSeq] on vsync, and blits
+ * [PlutoNative.renderBitmap] damage into the SurfaceView.
+ * Touch, pinch-zoom ([ZoomState]), scrollbars, and keyboard
+ * input on that surface are forwarded back through
+ * [PlutoNative] to the Rust core (`core/src/lib.rs`).
+ */
+
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.graphics.Paint
@@ -221,6 +235,7 @@ class ZoomState {
     @Volatile var dirty = false
     @Volatile var density = 1f
 
+    /** Keep the zoomed frame covering the surface (no gaps). */
     fun clampPan(w: Int, h: Int) {
         panX = panX.coerceIn(w - w * scale, 0f)
         panY = panY.coerceIn(h - h * scale, 0f)
@@ -236,16 +251,25 @@ class ZoomState {
         clampPan(w, h)
         dirty = true
     }
+    /** Pan the zoomed frame by a drag delta, then clamp. */
     fun panBy(dx: Float, dy: Float, w: Int, h: Int) {
         panX += dx; panY += dy
         clampPan(w, h)
         dirty = true
     }
+    /** Return to 1x zoom with no pan (Zoom button / double-tap). */
     fun reset() {
         scale = 1f; panX = 0f; panY = 0f; dirty = true
     }
 }
 
+/**
+ * Single-activity shell. Creates the native browser handle,
+ * hosts the Compose chrome ([PlutoChrome]), and destroys the
+ * handle with the activity. Incoming VIEW intents (links
+ * opened from other apps) are captured for the chrome to
+ * navigate to.
+ */
 class MainActivity : ComponentActivity() {
     companion object {
         private const val TAG = "pluto"
@@ -292,6 +316,7 @@ class MainActivity : ComponentActivity() {
     // recomposes instead of being read once and lost.
     private var incomingUrl by mutableStateOf<String?>(null)
 
+    /** Record an http(s) VIEW-intent URL for the chrome. */
     private fun captureViewIntent(intent: Intent?) {
         if (intent?.action == Intent.ACTION_VIEW) {
             val u = intent.dataString
@@ -302,12 +327,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Warm start: a new VIEW link arrives while running. */
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
         captureViewIntent(intent)
     }
 
+    /** Create the native handle and install the Compose UI. */
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         captureViewIntent(intent)
@@ -321,7 +348,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             // Cap font scale: at huge accessibility scales
             // sp text blew the chrome up until tabs/address
-            // were unusable (Joel screenshot 2026-12-23).
+            // were unusable (device screenshot 2026-12-23).
             // 1.3 keeps text large/readable, layout intact.
             val d = LocalDensity.current
             CompositionLocalProvider(LocalDensity provides
@@ -331,6 +358,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Destroy the native handle with the activity. */
     override fun onDestroy() {
         if (handle >= 0) PlutoNative.destroy(handle)
         // Reset so a stale handle cannot alias a later browser
@@ -339,6 +367,14 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    /**
+     * The whole browser chrome: auto-hiding tab strip,
+     * address bar with Back/Forward/Reload, loading and
+     * error status, and the engine SurfaceView with its
+     * gesture, scrollbar, and render-on-change plumbing.
+     * Every control here drives [PlutoNative]; page pixels
+     * only ever arrive via [PlutoNative.renderBitmap].
+     */
     @Composable
     private fun PlutoChrome() {
         var url by rememberSaveable { mutableStateOf("https://example.com") }
@@ -1733,7 +1769,7 @@ class MainActivity : ComponentActivity() {
                             // Title: single line, capped width.
                             // Narrow right-edge fade ONLY when
                             // the title actually overflows (per
-                            // Hootie spec) — no always-on slab,
+                            // design spec) — no always-on slab,
                             // no reserved fade padding, so a
                             // fitting title renders untouched
                             // and a long one can never widen/

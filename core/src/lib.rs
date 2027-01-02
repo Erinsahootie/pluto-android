@@ -16,6 +16,17 @@
 //!
 //! Without the `engine` feature this is the stage-1 lifecycle
 //! skeleton only, so the crate checks anywhere.
+//!
+//! How the parts link to the UI: the Kotlin shell
+//! (`MainActivity.kt`) drives this crate only through
+//! `PlutoNative.kt`, whose `external fun`s resolve to the
+//! `jni_bridge` symbols at the bottom of this file. Those wrap
+//! the `pluto_android_*` C API, which operates on `Browser`
+//! handles: navigation/history/load-state feed the address bar
+//! and Back/Forward/Reload buttons, `frame_seq` +
+//! `render_damage` feed the SurfaceView, and touch/wheel/
+//! set-scroll/key forward page input. URL normalisation and
+//! session history live here so the shell stays presentation.
 
 use std::ffi::{c_char, c_void, CStr};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,7 +134,7 @@ fn is_search_query(input: &str) -> bool {
 /// host case, userinfo, IDN — for the engine's URL parser.
 /// `Err` is the user-visible reason: a missing host, a
 /// whitespace/control character in the host, an
-/// unterminated/unbracketed IPv6 literal, or a port that
+/// unterminated/unbracketed/non-IPv6 bracketed literal, or a port that
 /// is not a number in 0..=65535 used to reach the engine
 /// and fail there with no explanation on the status line.
 /// The authority is never echoed into the error (it may
@@ -136,6 +147,13 @@ fn checked_authority(authority: &str) -> Result<String, String> {
         return Err("Pluto cannot open that URL — invalid host".into());
     }
     let hostport = authority.rsplit('@').next().unwrap_or("");
+    if hostport.is_empty() {
+        // `https://@/` / `https://user@/path`: userinfo with
+        // nothing after the `@` is no host at all. This used
+        // to pass (zero colons = plain host) and fail in the
+        // engine with no reason on the status line.
+        return Err("Pluto cannot open that URL — it has no host".into());
+    }
     let check_port = |port: &str| -> Result<(), String> {
         if port.bytes().all(|b| b.is_ascii_digit())
             && port.parse::<u32>().is_ok_and(|p| p <= 65535)
@@ -157,6 +175,19 @@ fn checked_authority(authority: &str) -> Result<String, String> {
         };
         if inside.is_empty() {
             return Err("Pluto cannot open that URL — it has no host".into());
+        }
+        // Brackets alone do not make an IPv6 literal:
+        // `[hello]`, `[::1::2]` and `[127.0.0.1]` used to
+        // pass here and fail opaquely in the engine, the
+        // exact outcome this check exists to prevent.
+        // Embedded IPv4 (`[::ffff:127.0.0.1]`) parses and
+        // stays valid; zone IDs (`[fe80::1%25eth0]`) do
+        // not parse, matching the engine URL parser.
+        if inside.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(
+                "Pluto cannot open that URL — invalid host (not a valid [IPv6] literal)"
+                    .into(),
+            );
         }
         return match after {
             "" => Ok(authority.to_string()),
@@ -296,12 +327,18 @@ fn normalize_url(input: &str) -> Result<String, String> {
 /// current entry instead of pushing. A traversal does not
 /// move `index` until its commit lands, so a failed load
 /// leaves history where it was; pressing Back again before
-/// the commit steps from the pending target.
+/// the commit steps from the pending target. A traversal
+/// whose load failed (or whose dispatch died) is remembered
+/// in `failed_traversal`: Reload retries that URL, and the
+/// retry must land on that entry again — dispatching it as
+/// a fresh navigation pushed a duplicate of the target and
+/// truncated the forward tail the traversal would have kept.
 #[derive(Debug, Default)]
 struct History {
     entries: Vec<String>,
     index: Option<usize>,
     pending: Option<usize>,
+    failed_traversal: Option<usize>,
 }
 
 impl History {
@@ -324,13 +361,43 @@ impl History {
             .is_some_and(|i| i + 1 < self.entries.len())
     }
     /// A fresh typed navigation supersedes any traversal
-    /// still in flight.
+    /// still in flight, and any failed one Reload could
+    /// have retried: the typed URL is the new target, even
+    /// when it happens to equal the failed entry.
     fn fresh_navigation(&mut self) {
         self.pending = None;
+        self.failed_traversal = None;
     }
+    /// Unstick `pending` (renderer died, dispatch took
+    /// nothing) but remember the target: Reload re-arms it
+    /// via `retry_traversal`. With nothing pending, an
+    /// already-remembered failure stays remembered — a
+    /// crash event arriving after the failure must not
+    /// disarm the retry.
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     fn cancel_traversal(&mut self) {
-        self.pending = None;
+        if let Some(p) = self.pending.take() {
+            self.failed_traversal = Some(p);
+        }
+    }
+    /// Reload is retrying `url`: if that is the entry a
+    /// failed traversal was headed to, re-arm it as
+    /// `pending` so the retry dispatches (and commits) as
+    /// a traversal landing on that entry, forward tail
+    /// kept. A stale index whose entry no longer matches
+    /// is dropped instead of landing Reload on whatever
+    /// now sits there. Entries only mutate through
+    /// commit/fresh/traversal, all of which clear
+    /// `failed_traversal`, so a match is the same entry.
+    fn retry_traversal(&mut self, url: &str) -> bool {
+        let Some(i) = self.failed_traversal.take() else {
+            return false;
+        };
+        if self.entries.get(i).map(String::as_str) != Some(url) {
+            return false;
+        }
+        self.pending = Some(i);
+        true
     }
     /// A traversal load failed: unstick `pending`, or the
     /// next commit (a link click on the page the user never
@@ -340,6 +407,9 @@ impl History {
     /// the failed URL is still the pending target — the
     /// user may already have pressed Back again, stepping
     /// to an older entry whose load is still in flight.
+    /// The failed target is remembered for Reload (see
+    /// `failed_traversal`); a duplicate failure event for
+    /// it finds nothing pending and leaves that intact.
     #[cfg_attr(not(feature = "engine"), allow(dead_code))]
     fn cancel_traversal_if(&mut self, url: &str) -> bool {
         let hit = self
@@ -348,15 +418,24 @@ impl History {
             .map(String::as_str)
             == Some(url);
         if hit {
-            self.pending = None;
+            self.failed_traversal = self.pending.take();
         }
         hit
     }
     fn commit(&mut self, url: &str, replace: bool) {
         if url.is_empty() {
-            self.pending = None;
+            // Nothing landed: a traversal in flight is a
+            // failed one Reload may retry, as above.
+            if let Some(p) = self.pending.take() {
+                self.failed_traversal = Some(p);
+            }
             return;
         }
+        // A real page landed, wherever it came from: any
+        // remembered failed traversal is superseded (its
+        // Reload retry, if that is what landed, already
+        // consumed it in `retry_traversal`).
+        self.failed_traversal = None;
         // ...unless the pending traversal target IS the blank
         // entry: that commit is the traversal landing.
         let pending_is_blank = self
@@ -425,6 +504,9 @@ impl History {
         if cur == 0 {
             return None;
         }
+        // A new traversal supersedes a remembered failed
+        // one; Reload now targets this step instead.
+        self.failed_traversal = None;
         self.pending = Some(cur - 1);
         self.entries.get(cur - 1).cloned()
     }
@@ -433,6 +515,7 @@ impl History {
         if cur + 1 >= self.entries.len() {
             return None;
         }
+        self.failed_traversal = None;
         self.pending = Some(cur + 1);
         self.entries.get(cur + 1).cloned()
     }
@@ -527,6 +610,26 @@ fn valid_render_size(width: i32, height: i32) -> bool {
         && (width as i64) * (height as i64) <= 32_000_000
 }
 
+/// Viewport (CSS px) clamp for create/resize: at least 1
+/// (a zero/negative surface must not leave a 0 viewport the
+/// scrollbar math divides by) and at most the render cap —
+/// the shell derives CSS px as surface/density, so a bogus
+/// density read used to hand the engine a near-i32::MAX
+/// viewport to lay out against, while only the render size
+/// was capped. No real surface exceeds 8192 CSS px.
+fn clamp_viewport(width: i32, height: i32) -> (i32, i32) {
+    (width.clamp(1, 8192), height.clamp(1, 8192))
+}
+
+/// Shell-supplied geometry (touch/wheel/scrollbar) must be
+/// finite before it reaches the engine: a NaN scroll offset
+/// (scrollbar math dividing by a zero maximum) would stick
+/// the page at NaN — every later scroll comparison against
+/// it is false — and poison the published scrollbar state.
+fn all_finite(vals: &[f32]) -> bool {
+    vals.iter().all(|v| v.is_finite())
+}
+
 /// Damage-only repaint encoding: 16-byte little-endian header
 /// (x, y, w, h of the dirty rect in surface px) followed by
 /// that rect's RGBA8 rows. The engine's DisplayList damage is
@@ -610,10 +713,9 @@ impl Browser {
     fn new(width: i32, height: i32, frame_seq: Arc<AtomicU64>, data_dir: &str) -> Self {
         #[cfg(not(feature = "engine"))]
         let _ = data_dir;
-        // Clamp like the engine config (max(1)): a zero or
-        // negative surface size must not leave a 0 viewport
-        // the scrollbar math divides by.
-        let (width, height) = (width.max(1), height.max(1));
+        // Clamp both ends (see clamp_viewport); the engine
+        // is spawned with these same clamped dims below.
+        let (width, height) = clamp_viewport(width, height);
         Self {
             url: "about:blank".into(),
             reload_url: "about:blank".into(),
@@ -705,7 +807,8 @@ impl Browser {
     /// turned Reload of such a page into a rejection or
     /// a DuckDuckGo search for the URL itself.
     /// `traversal` re-dispatches a pending Back/Forward
-    /// step (reload pressed before its commit landed):
+    /// step (reload pressed before its commit landed, or
+    /// after that step failed and `reload` re-armed it):
     /// pending is kept so the commit lands on that entry
     /// instead of pushing a duplicate and truncating the
     /// forward tail, and the engine still fires popstate.
@@ -773,8 +876,14 @@ impl Browser {
     /// same-URL commit (no duplicate entry, forward tail
     /// kept); when the target is a traversal still in
     /// flight, that step is re-dispatched as a traversal
-    /// rather than superseded. False when there is
-    /// nothing to reload or no live engine took it.
+    /// rather than superseded, and likewise when it is a
+    /// traversal whose load already failed — the retry
+    /// re-arms that entry (`retry_traversal`) instead of
+    /// pushing a duplicate and truncating forward. If the
+    /// re-armed dispatch itself dies, `dispatch` cancels
+    /// it back into the remembered failure, so the next
+    /// Reload retries the same step again. False when
+    /// there is nothing to reload or no live engine took it.
     fn reload(&mut self) -> bool {
         self.poll();
         let target = self.reload_url.clone();
@@ -783,13 +892,14 @@ impl Browser {
             return false;
         }
         plog!("reload url={target}");
-        let traversal = self.history.pending_url() == Some(target.as_str());
+        let traversal = self.history.pending_url() == Some(target.as_str())
+            || self.history.retry_traversal(&target);
         self.dispatch(target, traversal)
     }
     fn resize(&mut self, width: i32, height: i32) {
         // Viewport is CSS px (surface / density from Kotlin);
         // renderBitmap size is surface px, scale is the ratio.
-        let (width, height) = (width.max(1), height.max(1));
+        let (width, height) = clamp_viewport(width, height);
         plog!("resize viewport {width}x{height}");
         self.width = width;
         self.height = height;
@@ -1065,8 +1175,12 @@ pub extern "C" fn pluto_android_resize(handle: i64, width: i32, height: i32) {
 }
 
 /// Touch: MotionEvent action 0=down 1=up 2=move 3=cancel, page coords.
+/// Non-finite coords are dropped (see all_finite).
 #[no_mangle]
 pub extern "C" fn pluto_android_touch(handle: i64, action: i32, x: f32, y: f32) {
+    if !all_finite(&[x, y]) {
+        return;
+    }
     let _ = with_browser(handle, |b| {
         #[cfg(feature = "engine")]
         if let Some(e) = &mut b.engine {
@@ -1085,6 +1199,9 @@ pub extern "C" fn pluto_android_touch(handle: i64, action: i32, x: f32, y: f32) 
 /// up), matching wheel-down.
 #[no_mangle]
 pub extern "C" fn pluto_android_wheel(handle: i64, x: f32, y: f32, dx: f32, dy: f32) {
+    if !all_finite(&[x, y, dx, dy]) {
+        return;
+    }
     let _ = with_browser(handle, |b| {
         #[cfg(feature = "engine")]
         if let Some(e) = &mut b.engine {
@@ -1099,6 +1216,9 @@ pub extern "C" fn pluto_android_wheel(handle: i64, x: f32, y: f32, dx: f32, dy: 
 /// clamped host-side to the page maximum).
 #[no_mangle]
 pub extern "C" fn pluto_android_set_scroll(handle: i64, x: f32, y: f32) {
+    if !all_finite(&[x, y]) {
+        return;
+    }
     let _ = with_browser(handle, |b| {
         #[cfg(feature = "engine")]
         if let Some(e) = &mut b.engine {
@@ -1445,8 +1565,11 @@ mod engine {
                 let (mx, my) = compositor.max_scroll();
                 if let Ok(mut s) = shared.lock() {
                     s.scroll = crate::ScrollState {
-                        x: sx,
-                        y: sy,
+                        // Never publish a non-finite offset:
+                        // it poisons the shell's scrollbar
+                        // math the same way a NaN input would.
+                        x: if sx.is_finite() { sx } else { 0.0 },
+                        y: if sy.is_finite() { sy } else { 0.0 },
                         // Unbounded until a list lands; the
                         // shell must not draw a thumb for it.
                         max_x: if mx.is_finite() { mx } else { 0.0 },
@@ -1540,7 +1663,9 @@ mod engine {
                                     s.load_error = reason;
                                 }
                             }
-                            EmbedEvent::ScrollViewport { dx, dy } => {
+                            EmbedEvent::ScrollViewport { dx, dy }
+                                if crate::all_finite(&[dx, dy]) =>
+                            {
                                 let before = compositor.scroll();
                                 compositor.scroll_by(dx, dy);
                                 if compositor.scroll() != before {
@@ -1895,6 +2020,10 @@ mod engine {
 mod jni_bridge {
     //! Real JNI symbols for PlutoNative (stage 1 exported only
     //! C names, which Kotlin `external fun` never resolves).
+    //! Each symbol is a thin marshalling wrapper over the
+    //! `pluto_android_*` C API / `Browser` method of the same
+    //! name; the UI contract for each is documented on the
+    //! matching `external fun` in `PlutoNative.kt`.
     use super::*;
     use jni::objects::{JClass, JString};
     use jni::sys::{jbyteArray, jint, jlong, jstring};
@@ -2163,6 +2292,11 @@ mod tests {
         );
         assert_eq!(ok("[::1]:8080/x"), "https://[::1]:8080/x");
         assert_eq!(ok("https://[::1]/"), "https://[::1]/");
+        // Embedded-IPv4 IPv6 literal is still a literal.
+        assert_eq!(
+            ok("https://[::ffff:127.0.0.1]:8080/"),
+            "https://[::ffff:127.0.0.1]:8080/"
+        );
         // Malformed authority: rejected here with a reason
         // instead of an opaque engine load failure.
         for (bad, why) in [
@@ -2172,6 +2306,10 @@ mod tests {
             ("//", "no host"),
             ("https://:8080/", "no host"),
             (":8080", "no host"),
+            // Userinfo with nothing after the `@`.
+            ("https://@/", "no host"),
+            ("https://user@/path", "no host"),
+            ("https://user:pass@/", "no host"),
             ("example.com:abc", "invalid port"),
             ("localhost:abc/x", "invalid port"),
             ("example.com:99999", "invalid port"),
@@ -2181,6 +2319,12 @@ mod tests {
             ("::1", "invalid host"),
             ("[::1", "invalid host"),
             ("https://[::1]x/", "invalid host"),
+            // Bracketed but not IPv6: used to reach the
+            // engine and fail there with no reason.
+            ("https://[hello]/", "invalid host"),
+            ("https://[::1::2]/", "invalid host"),
+            ("https://[127.0.0.1]/", "invalid host"),
+            ("https://[fe80::1%25eth0]/", "invalid host"),
         ] {
             let err = normalize_url(bad).unwrap_err();
             assert!(err.contains(why), "{bad}: {err}");
@@ -2327,6 +2471,69 @@ mod tests {
         assert_eq!(b.history.forward().as_deref(), Some("https://c.example/"));
     }
 
+    /// Reload after a traversal load *failed*: pending was
+    /// unstuck (still on the page never left), but the
+    /// retry must land on the traversal's entry, not push
+    /// a duplicate of it and truncate the forward tail.
+    /// Engine timing simulated on a bare Browser, as above.
+    #[cfg(not(feature = "engine"))]
+    #[test]
+    fn reload_after_failed_traversal_relands_on_entry() {
+        let mut b = Browser::new(800, 600, Arc::new(AtomicU64::new(0)), "");
+        for u in ["https://a.example/", "https://b.example/", "https://c.example/"] {
+            b.apply_load_event(LoadEvent::Commit(u.into(), false));
+        }
+        // Back to b fails (twice: a duplicate failure event
+        // must not disarm the retry). Still on c.
+        assert_eq!(b.history.back().as_deref(), Some("https://b.example/"));
+        b.reload_url = "https://b.example/".into(); // traverse dispatch
+        b.apply_load_event(LoadEvent::Failed("https://b.example/".into()));
+        b.apply_load_event(LoadEvent::Failed("https://b.example/".into()));
+        assert!(b.history.can_back() && !b.history.can_forward(), "still on c");
+        // Reload retries b as a traversal: lands on b, no
+        // duplicate entry, c still reachable forward.
+        assert!(b.reload());
+        assert_eq!(b.url, "https://b.example/");
+        assert_eq!(b.history.entries.len(), 3, "no duplicate b");
+        assert!(b.history.can_back() && b.history.can_forward(), "on b, c kept");
+        assert!(b.go_history(false));
+        assert_eq!(b.url, "https://c.example/");
+        // Same for a failed Forward step: back to b lands,
+        // forward to c fails, Reload lands on c in place.
+        assert!(b.go_history(true));
+        assert_eq!(b.history.forward().as_deref(), Some("https://c.example/"));
+        b.reload_url = "https://c.example/".into();
+        b.apply_load_event(LoadEvent::Failed("https://c.example/".into()));
+        assert!(b.history.can_back() && b.history.can_forward(), "still on b");
+        assert!(b.reload());
+        assert_eq!(b.history.entries.len(), 3, "no duplicate c");
+        assert!(b.history.can_back() && !b.history.can_forward(), "on c");
+
+        // History-level disarm rules: a fresh navigation or
+        // a landed commit supersedes the remembered
+        // failure, while cancelling a re-armed retry (its
+        // dispatch died) remembers it again for next time.
+        let mut h = History::default();
+        for u in ["https://a.example/", "https://b.example/", "https://c.example/"] {
+            h.commit(u, false);
+        }
+        assert_eq!(h.back().as_deref(), Some("https://b.example/"));
+        assert!(h.cancel_traversal_if("https://b.example/"));
+        h.fresh_navigation();
+        assert!(!h.retry_traversal("https://b.example/"), "typed nav disarms");
+        assert_eq!(h.back().as_deref(), Some("https://b.example/"));
+        assert!(h.cancel_traversal_if("https://b.example/"));
+        h.commit("https://d.example/", false); // link click from c
+        assert!(!h.retry_traversal("https://b.example/"), "commit disarms");
+        assert_eq!(h.back().as_deref(), Some("https://c.example/"));
+        assert!(h.cancel_traversal_if("https://c.example/"));
+        assert!(h.retry_traversal("https://c.example/"), "re-armed");
+        h.cancel_traversal(); // re-armed dispatch died
+        assert!(h.retry_traversal("https://c.example/"), "remembered again");
+        h.commit("https://c.example/", false);
+        assert!(h.can_back() && h.can_forward(), "landed on c, d kept");
+    }
+
     #[test]
     fn lifecycle() {
         let h = pluto_android_create(800, 600);
@@ -2414,7 +2621,7 @@ mod tests {
         assert_eq!(enc.len(), 16);
         // One pixel at (2,1) -> 1x1 rect carrying that pixel.
         let mut cur = prev.clone();
-        cur[(1 * 4 + 2) * 4] = 255;
+        cur[(4 + 2) * 4] = 255; // (row 1 * width 4 + col 2) * 4 bytes
         let enc = encode_damage(Some(&prev), &cur, 4, 3);
         assert_eq!(hdr(&enc), (2, 1, 1, 1));
         assert_eq!(&enc[16..], &[255, 0, 0, 0]);
@@ -2633,6 +2840,46 @@ mod tests {
         pluto_android_resize(h, 0, -1);
         assert_eq!(unsafe { pluto_android_scroll_state(h, st.as_mut_ptr(), 6) }, 6);
         assert_eq!((st[4], st[5]), (1.0, 1.0), "resize clamps viewport");
+        pluto_android_destroy(h);
+    }
+
+    /// Shell geometry boundary: viewport dims clamp at the
+    /// render cap too (not just at 1), and non-finite
+    /// touch/wheel/scroll inputs are dropped instead of
+    /// reaching the engine, where a NaN scroll offset would
+    /// stick the page. Handle stays fully usable after.
+    #[test]
+    fn viewport_cap_and_nonfinite_input_guards() {
+        assert_eq!(clamp_viewport(412, 915), (412, 915));
+        assert_eq!(clamp_viewport(i32::MAX, 8193), (8192, 8192));
+        assert_eq!(clamp_viewport(0, -7), (1, 1));
+        assert!(all_finite(&[0.0, -1.5, 1e30]));
+        assert!(!all_finite(&[f32::NAN]));
+        assert!(!all_finite(&[1.0, f32::INFINITY]));
+        assert!(!all_finite(&[f32::NEG_INFINITY, 1.0]));
+
+        let h = pluto_android_create(i32::MAX, i32::MIN);
+        assert!(h >= 0);
+        let mut st = [0f32; 6];
+        assert_eq!(unsafe { pluto_android_scroll_state(h, st.as_mut_ptr(), 6) }, 6);
+        assert_eq!((st[4], st[5]), (8192.0, 1.0), "create caps viewport");
+        pluto_android_resize(h, 100_000, 915);
+        assert_eq!(unsafe { pluto_android_scroll_state(h, st.as_mut_ptr(), 6) }, 6);
+        assert_eq!((st[4], st[5]), (8192.0, 915.0), "resize caps viewport");
+
+        // Dropped, not dispatched, and no panic/poisoning:
+        // the same handle still navigates and reports state.
+        pluto_android_touch(h, 0, f32::NAN, 10.0);
+        pluto_android_touch(h, 1, 10.0, f32::INFINITY);
+        pluto_android_wheel(h, 10.0, 10.0, 0.0, f32::NAN);
+        pluto_android_wheel(h, f32::NEG_INFINITY, 10.0, 0.0, 5.0);
+        pluto_android_set_scroll(h, f32::NAN, f32::NAN);
+        pluto_android_set_scroll(h, 0.0, f32::INFINITY);
+        let c = std::ffi::CString::new("a.example").unwrap();
+        assert_eq!(unsafe { pluto_android_navigate(h, c.as_ptr()) }, 0);
+        assert_eq!(pluto_android_load_state(h), 0);
+        assert_eq!(unsafe { pluto_android_scroll_state(h, st.as_mut_ptr(), 6) }, 6);
+        assert!(st.iter().all(|v| v.is_finite()), "scroll state finite: {st:?}");
         pluto_android_destroy(h);
     }
 
